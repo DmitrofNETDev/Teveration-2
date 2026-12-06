@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased (engine for Teveration 2)
+
+- **Repeatable on CUDA.** The fork's MMQ kernels are not repeatable for any quantized type: about one dense prediction in
+  ten came back with NaN normals or wrong rows (40-run stress test on the 1.0.1 files: 3 to 7 bad runs). The ternary
+  backbone (`GGML_CUDA_PTQ1_0_MMQ_MAX_BATCH`, set to 0 by the runtime) and every other quantized type
+  (`cpp/patches/0004`, extends 0003) take the dequantize + cuBLAS route: 0 bad runs in 40.
+- **Smaller files, same math.** Position tables may be stored in F16: the vision tower casts its table to F32 before
+  interpolating (`cpp/patches/0005`), and the image net widens 1-D and position tensors stored in F16 to F32 on load.
+- The patch step treats every patch up to the last one that reverse-applies as applied (0004 changes 0003's lines).
+
 ## 1.0.1 (2026-12-03)
 
 - **One file, read in place.** The engine loads `Teveration-1-<quality>.gguf` directly: a patch to the fork's GGUF reader

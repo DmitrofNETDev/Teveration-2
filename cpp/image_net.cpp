@@ -90,9 +90,15 @@ void ImageNet::load(const std::string & path, bool use_gpu, int n_threads) {
     const int64_t n = gguf_get_n_tensors(g);
     ggml_init_params ip = {(size_t) (n + 1) * ggml_tensor_overhead(), nullptr, true};
     ctx_data = ggml_init(ip);
+    // Storage-only F16: norms, biases (1-D) and the position tables may be stored in F16; they are widened to F32 on load
+    // (the graphs add them with the CUDA add, which wants F32 operands), so the file is smaller and the math is unchanged.
+    std::vector<bool> widen((size_t) n, false);
     for (int64_t i = 0; i < n; i++) {
         const char * name = gguf_get_tensor_name(g, i);
-        ggml_tensor * t = ggml_dup_tensor(ctx_data, ggml_get_tensor(meta, name));
+        ggml_tensor * m = ggml_get_tensor(meta, name);
+        const std::string s = name;
+        widen[i] = m->type == GGML_TYPE_F16 && (ggml_n_dims(m) == 1 || s == "head.pos" || s.find("positional_embedding") != std::string::npos);
+        ggml_tensor * t = widen[i] ? ggml_new_tensor(ctx_data, GGML_TYPE_F32, GGML_MAX_DIMS, m->ne) : ggml_dup_tensor(ctx_data, m);
         ggml_set_name(t, name);
         tensors[name] = t;
     }
@@ -102,14 +108,21 @@ void ImageNet::load(const std::string & path, bool use_gpu, int n_threads) {
     std::ifstream fin(path, std::ios::binary);
     std::vector<char> tmp;
     const size_t base = gguf_get_data_offset(g);
+    std::vector<float> wide;
     for (int64_t i = 0; i < n; i++) {
         ggml_tensor * t = tensors[gguf_get_tensor_name(g, i)];
-        const size_t nb = ggml_nbytes(t);
+        const size_t nb = gguf_get_tensor_size(g, i);
         tmp.resize(nb);
         fin.seekg((std::streamoff) (base + gguf_get_tensor_offset(g, i)));
         fin.read(tmp.data(), (std::streamsize) nb);
         if (!fin) fail("truncated tensor data in " + path);
-        ggml_backend_tensor_set(t, tmp.data(), 0, nb);
+        if (widen[i]) {
+            wide.resize((size_t) ggml_nelements(t));
+            ggml_fp16_to_fp32_row((const ggml_fp16_t *) tmp.data(), wide.data(), (int64_t) wide.size());
+            ggml_backend_tensor_set(t, wide.data(), 0, ggml_nbytes(t));
+        } else {
+            ggml_backend_tensor_set(t, tmp.data(), 0, nb);
+        }
     }
     gguf_free(g);
     ggml_free(meta);
@@ -217,6 +230,11 @@ std::vector<float> ImageNet::run(Graph & g, ggml_tensor * out) {
     return res;
 }
 
+// position tables may be stored in F16 (or quantized): the CUDA add wants both operands in F32
+static ggml_tensor * f32(ggml_context * c, ggml_tensor * t) {
+    return t->type == GGML_TYPE_F32 ? t : ggml_cast(c, t, GGML_TYPE_F32);
+}
+
 static ggml_tensor * lin(ggml_context * c, ggml_tensor * x, ggml_tensor * w, ggml_tensor * b) {
     ggml_tensor * y = ggml_mul_mat(c, w, x);
     return b ? ggml_add(c, y, b) : y;
@@ -285,7 +303,7 @@ std::vector<float> ImageNet::code_logits(const std::vector<float> & hq, const st
     auto row = [&](ggml_tensor * t, int j) { return ggml_view_1d(c, t, W, (size_t) j * W * sizeof(float)); };
 
     ggml_tensor * x = ggml_add(c, lin(c, h, get("head.inp.weight"), get("head.inp.bias")), lin(c, st, get("head.zin.weight"), get("head.zin.bias")));
-    x = ggml_add(c, x, get("head.pos"));
+    x = ggml_add(c, x, f32(c, get("head.pos")));
     for (int b = 0; b < head_depth; b++) {
         const std::string p = "head.blocks." + std::to_string(b) + ".";
         ggml_tensor * y = ggml_add(c, ggml_mul(c, ggml_norm(c, x, 1e-6f), row(A, b * 6 + 1)), row(A, b * 6 + 0));
@@ -385,9 +403,9 @@ std::vector<float> ImageNet::decode(const std::vector<int32_t> & codes, const st
         ggml_context * c = g.ctx;
         auto D = [&](const std::string & s) { return get("decoder." + s); };
         ggml_tensor * lat = ggml_add(c, lin(c, g.input(z, code_dim, n_lat), D("decoder_embed.weight"), D("decoder_embed.bias")),
-                                     D("latent_token_positional_embedding"));
+                                     f32(c, D("latent_token_positional_embedding")));
         ggml_tensor * txt = ggml_add(c, lin(c, g.input(tg, text_width, n_txt), D("text_guidance_proj.weight"), D("text_guidance_proj.bias")),
-                                     D("text_guidance_positional_embedding"));
+                                     f32(c, D("text_guidance_positional_embedding")));
         ggml_tensor * x = ggml_concat(c, ggml_concat(c, g.input(dec_mask_tokens, W, n_patch + 1), lat, 1), txt, 1);
         x = layer_norm(c, x, D("ln_pre.weight"), D("ln_pre.bias"), 1e-5f);
         const int64_t n = x->ne[1];

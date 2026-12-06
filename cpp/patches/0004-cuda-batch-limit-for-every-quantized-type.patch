@@ -1,0 +1,18 @@
+diff --git a/ggml/src/ggml-cuda/mmq.cu b/ggml/src/ggml-cuda/mmq.cu
+index c77471d..c195230 100644
+--- a/ggml/src/ggml-cuda/mmq.cu
++++ b/ggml/src/ggml-cuda/mmq.cu
+@@ -581,9 +581,10 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
+     }
+ #endif
+ 
+-    if (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q8_0) {
+-        // Teveration: above this batch size Q4_0 and Q8_0 weights take the dequantize + cuBLAS path instead of the
+-        // tensor-core MMQ tiles (0: always cuBLAS). Unset: the fork's default.
++    {
++        // Teveration: above this batch size quantized weights (every type but PTQ1_0, which has its own variable above)
++        // take the dequantize + cuBLAS path instead of the tensor-core MMQ tiles (0: always cuBLAS). Unset: the fork's
++        // default. The fork's MMQ tiles are not repeatable: Q5_0 and Q6_K weights gave NaN rows now and then.
+         static const int64_t max_batch = [] {
+             const char * s = getenv("GGML_CUDA_Q_MMQ_MAX_BATCH");
+             return s ? (int64_t) atoll(s) : (int64_t) INT64_MAX;

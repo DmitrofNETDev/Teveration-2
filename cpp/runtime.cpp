@@ -163,13 +163,24 @@ void Teveration::load(const Options & o) {
         mtmd_log_set(quiet_log, nullptr);
     }
     if (opt.threads <= 0) opt.threads = std::max(1u, std::thread::hardware_concurrency() / 2);
-    // CUDA: Q4_0 and Q8_0 weights take the dequantize + cuBLAS route; the fork's MMQ kernels for them are not repeatable on
-    // the adapter's matrices (see cpp/backbone.cpp). The variable is read once, when the first such product runs.
+    // CUDA: quantized weights take the dequantize + cuBLAS route; the fork's MMQ kernels are not repeatable (Q4_0 and Q8_0
+    // on the adapter's matrices, see cpp/backbone.cpp; Q5_0 and Q6_K gave NaN rows; patches 0003 and 0004). The variable
+    // is read once, when the first such product runs.
     if (!getenv("GGML_CUDA_Q_MMQ_MAX_BATCH")) {
 #ifdef _WIN32
         _putenv_s("GGML_CUDA_Q_MMQ_MAX_BATCH", "0");
 #else
         setenv("GGML_CUDA_Q_MMQ_MAX_BATCH", "0", 0);
+#endif
+    }
+    // CUDA: the fork's PTQ1_0 MMQ tiles are not repeatable either: about one dense prediction in ten came back with NaN
+    // normals or wrong rows (40-run stress test on the T1 files: 3 to 7 bad runs with MMQ, 0 with this route). The
+    // ternary backbone takes the dequantize + cuBLAS route unless the variable is set.
+    if (!getenv("GGML_CUDA_PTQ1_0_MMQ_MAX_BATCH")) {
+#ifdef _WIN32
+        _putenv_s("GGML_CUDA_PTQ1_0_MMQ_MAX_BATCH", "0");
+#else
+        setenv("GGML_CUDA_PTQ1_0_MMQ_MAX_BATCH", "0", 0);
 #endif
     }
     llama_backend_init();
