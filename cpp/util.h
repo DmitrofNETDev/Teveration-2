@@ -1,6 +1,9 @@
 // Small helpers of the Teveration runtime: .npy files (for tests and for handing results to Python), timing, logging.
 #pragma once
 
+#include <algorithm>
+#include <thread>
+#include <vector>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -95,6 +98,22 @@ inline void npy_save(const std::string & path, const std::vector<float> & v, con
 
 inline void npy_save(const std::string & path, const std::vector<int32_t> & v, const std::vector<int64_t> & shape) {
     npy_save_raw(path, v.data(), "<i4", shape);
+}
+
+
+// f(0) .. f(n-1) on up to 8 threads; each index is computed by one thread exactly as a plain loop would
+template <typename F>
+inline void parallel_for(int n, F && f) {
+    const unsigned hc = std::thread::hardware_concurrency();
+    const int nt = std::min(n, std::min(8, (int) (hc ? hc : 1)));
+    if (nt <= 1) {
+        for (int i = 0; i < n; i++) f(i);
+        return;
+    }
+    std::vector<std::thread> th;
+    th.reserve((size_t) nt);
+    for (int t = 0; t < nt; t++) th.emplace_back([&f, n, nt, t] { for (int i = t; i < n; i += nt) f(i); });
+    for (auto & x : th) x.join();
 }
 
 }  // namespace tev

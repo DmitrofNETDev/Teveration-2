@@ -1,4 +1,4 @@
-/* Teveration 1: C interface of the runtime (shared library "teveration"). Every other binding (Python, diffusers,
+/* Teveration: C interface of the runtime (shared library "teveration"). Every other binding (Python, diffusers,
  * transformers, ComfyUI) goes through these calls.
  *
  * A call returns 0 on success; on failure tev_last_error() holds the reason. Images are 8-bit RGB, row-major, interleaved.
@@ -26,7 +26,8 @@ typedef struct tev_model tev_model;
 
 /* The four GGUF files; mmproj may be NULL (text-to-image only). use_gpu 0 keeps everything on the CPU; threads 0 = auto. */
 TEV_API tev_model * tev_load(const char * backbone, const char * adapter, const char * image, const char * mmproj, int use_gpu, int threads);
-/* A one-file model (Teveration-1-small / -balanced / -high.gguf), read in place: nothing is unpacked.
+/* A one-file model (Teveration-2.gguf, -t2i, -fast, -t2i-fast; Teveration 1 files too), read in place: nothing is unpacked.
+   A fast file (or TEVERATION_FAST=1) keeps 16-bit copies of the weights on the GPU: more GPU memory, the same pictures.
    vision 0 leaves the vision tower out (text-to-image only). */
 TEV_API tev_model * tev_load_file(const char * model, int vision, int use_gpu, int threads);
 TEV_API void        tev_free(tev_model * m);

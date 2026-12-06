@@ -31,7 +31,7 @@ static int guarded(F && f) {
 extern "C" {
 
 const char * tev_last_error(void) { return g_error.c_str(); }
-const char * tev_version(void) { return "1.0.1"; }
+const char * tev_version(void) { return "2.0.0"; }
 
 tev_model * tev_load(const char * backbone, const char * adapter, const char * image, const char * mmproj, int use_gpu, int threads) {
     tev_model * h = nullptr;

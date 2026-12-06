@@ -1,4 +1,7 @@
 #include "runtime.h"
+#include "single.h"
+#include <chrono>
+#include <cstdio>
 #include "util.h"
 
 #include "gguf.h"
@@ -191,7 +194,8 @@ void Teveration::load(const Options & o) {
     bpe.init(net.clip_vocab, net.clip_merges);
     bb.load(opt.backbone, opt.adapter, opt.gpu ? -1 : 0, opt.threads, opt.one_file);
     if (bb.n_embd != net.hidden) fail("the backbone and the image file do not belong together");
-    if (!opt.mmproj.empty()) {
+    // a text-to-image-only one-file model has no vision part: load it without the vision tower
+    if (!opt.mmproj.empty() && !(opt.one_file && !single_has_part(opt.mmproj, "mmproj"))) {
         clip_context_params cp = {};
         cp.use_gpu = opt.gpu;
         const char * fa = getenv("TEVERATION_FLASH_ATTN");                  // plain attention, see Backbone::load
@@ -203,12 +207,46 @@ void Teveration::load(const Options & o) {
         gguf_set_part("");
         if (!vision) fail("cannot load the vision tower " + opt.mmproj);
     }
+    // fast mode (TEVERATION_FAST=1, or a file whose metadata says teveration.fast): the GPU keeps a 16-bit copy of every
+    // quantized weight after its first product (patch 0006), so later products skip the conversion. Same pictures, bit
+    // for bit; costs GPU memory: what is free after loading, less a working margin.
+    {
+        bool fast = false;
+        if (const char * e = getenv("TEVERATION_FAST")) {
+            fast = atoi(e) != 0;
+        } else if (opt.one_file) {
+            gguf_init_params gp = {true, nullptr};
+            if (gguf_context * g = gguf_init_from_file(opt.backbone.c_str(), gp)) {
+                const int64_t k = gguf_find_key(g, "teveration.fast");
+                fast = k >= 0 && gguf_get_kv_type(g, k) == GGUF_TYPE_BOOL && gguf_get_val_bool(g, k);
+                gguf_free(g);
+            }
+        }
+        ggml_backend_dev_t dev = net.backend_name() != "CPU" ? ggml_backend_get_device(net.gpu_backend()) : nullptr;
+        if (fast && dev && !getenv("GGML_CUDA_WEIGHT_CACHE_MB")) {
+            size_t free_b = 0, total_b = 0;
+            ggml_backend_dev_memory(dev, &free_b, &total_b);
+            const size_t margin = std::max<size_t>((size_t) 1536 << 20, total_b / 8);
+            const size_t mb = free_b > margin ? (free_b - margin) >> 20 : 0;
+            const std::string v = std::to_string(mb);
+#ifdef _WIN32
+            _putenv_s("GGML_CUDA_WEIGHT_CACHE_MB", v.c_str());
+#else
+            setenv("GGML_CUDA_WEIGHT_CACHE_MB", v.c_str(), 1);
+#endif
+            fast_cache_mb = (int) mb;
+        }
+    }
     if (opt.gpu && net.backend_name() != "CPU") release_host_memory();
 }
 
 Teveration::~Teveration() {
     if (vision) clip_free(vision);
 }
+
+// TEVERATION_TIMING=1: stage times of each picture on stderr (wall clock; every stage returns host data, so it is synchronous)
+static double tev_now() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+static bool tev_timing() { static const bool on = getenv("TEVERATION_TIMING") && atoi(getenv("TEVERATION_TIMING")) != 0; return on; }
 
 void Teveration::sample_state(Rng & rng, std::vector<float> & state, int & k_masked) const {
     const int n = net.n_codes, d = net.code_dim;
@@ -228,13 +266,15 @@ void Teveration::sample_state(Rng & rng, std::vector<float> & state, int & k_mas
 std::vector<int32_t> Teveration::sample_codes(const std::vector<float> & logits, Rng & rng, const std::vector<float> * u) const {
     const int n = net.n_codes, K = net.codebook_size;
     std::vector<int32_t> codes(n);
-    std::vector<double> p(K);
-    for (int i = 0; i < n; i++) {
+    std::vector<double> draw(n);                                         // the draws in position order, as before
+    for (int i = 0; i < n; i++) draw[i] = u ? (double) (*u)[i] : rng.uniform();
+    parallel_for(n, [&](int i) {
+        std::vector<double> p(K);
         const float * l = logits.data() + (size_t) i * K;
         const float mx = *std::max_element(l, l + K);
         double sum = 0;
         for (int k = 0; k < K; k++) sum += (p[k] = std::exp((double) l[k] - mx));
-        const double target = (u ? (double) (*u)[i] : rng.uniform()) * sum;
+        const double target = draw[i] * sum;
         double acc = 0;
         int pick = K - 1;
         for (int k = 0; k < K; k++) {
@@ -242,7 +282,7 @@ std::vector<int32_t> Teveration::sample_codes(const std::vector<float> & logits,
             if (acc >= target) { pick = k; break; }
         }
         codes[i] = pick;
-    }
+    });
     return codes;
 }
 
@@ -277,16 +317,25 @@ Image Teveration::text_to_image(const std::string & prompt, uint64_t seed, std::
     seg.tokens = t2i_tokens(prompt);
     const int n = (int) seg.tokens.size();
     seg.pos = Backbone::text_pos(0, n);
-    const std::vector<float> hq = bb.forward({seg}, net.decision_inputs(state, k), Backbone::text_pos(n, net.n_codes));
+    const double t0 = tev_now();
+    const std::vector<float> din = net.decision_inputs(state, k);
+    const double t1 = tev_now();
+    const std::vector<float> hq = bb.forward({seg}, din, Backbone::text_pos(n, net.n_codes));
+    const double t2 = tev_now();
     const std::vector<float> logits = net.code_logits(hq, state, k);
+    const double t3 = tev_now();
     const std::vector<int32_t> codes = sample_codes(logits, rng, u_in);
+    const double t4 = tev_now();
     if (logits_out) *logits_out = logits;
     if (codes_out) *codes_out = codes;
-    return decode ? decode_codes(codes, prompt) : Image();
+    Image out = decode ? decode_codes(codes, prompt) : Image();
+    if (tev_timing()) fprintf(stderr, "timing t2i tokens %d: inputs %.1f ms, backbone %.1f ms, head %.1f ms, sample %.1f ms, decode %.1f ms\n", n, t1 - t0, t2 - t1, t3 - t2, t4 - t3, tev_now() - t4);
+    return out;
 }
 
 std::vector<float> Teveration::vision_tokens(const Image & im, int & gh, int & gw) {
-    if (!vision) fail("this task needs the vision tower: pass --mmproj");
+    if (!vision) fail(opt.one_file ? "this file is text-to-image only (it has no vision tower): image-to-image and dense prediction need Teveration-2.gguf or Teveration-2-fast.gguf"
+                               : "this task needs the vision tower: pass --mmproj");
     clip_image_f32 img;
     img.set_size({im.width, im.height}, false, false);
     std::vector<float> buf((size_t) im.width * im.height * 3);

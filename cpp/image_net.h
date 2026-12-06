@@ -56,6 +56,7 @@ struct ImageNet {
     ggml_tensor * get(const std::string & name) const;
     bool has(const std::string & name) const { return tensors.count(name) > 0; }
     std::string backend_name() const;
+    ggml_backend_t gpu_backend() const { return backend; }
 
     // host copies of the small tables
     std::vector<float> codebook, codebook_std, mask_emb;

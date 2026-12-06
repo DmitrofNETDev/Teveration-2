@@ -139,6 +139,15 @@ inline bool is_single(const std::string & path) {
     }
 }
 
+// true when the one-file model carries the named part (a text-to-image-only file has no "mmproj")
+inline bool single_has_part(const std::string & path, const std::string & part) {
+    try {
+        return single_detail::find(single_detail::read_head(path), "single." + part + ".offset") != nullptr;
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
 // the parts of a one-file model as files the loaders read; they are written on first use
 inline SingleParts unpack_single(const std::string & path, bool vision) {
     using namespace single_detail;
@@ -224,12 +233,17 @@ inline SingleParts unpack_single(const std::string & path, bool vision) {
     return out;
 }
 
-// the one-file model of a quality in a folder ("" when there is none)
-inline std::string find_single(const std::string & dir, const std::string & quality) {
+// the one-file model of a variant in a folder ("" when there is none): full -> Teveration-2.gguf, t2i / fast / t2i-fast ->
+// Teveration-2-<variant>.gguf; a Teveration 1 name (Teveration-1-<quality>.gguf) is found too
+inline std::string find_single(const std::string & dir, const std::string & variant) {
     namespace fs = std::filesystem;
     if (dir.empty() || !fs::is_directory(dir)) return "";
-    const fs::path p = fs::path(dir) / ("Teveration-1-" + quality + ".gguf");
-    return fs::exists(p) ? p.string() : "";
+    for (const std::string & n : {variant == "full" ? std::string("Teveration-2.gguf") : "Teveration-2-" + variant + ".gguf",
+                                  "Teveration-1-" + variant + ".gguf"}) {
+        const fs::path p = fs::path(dir) / n;
+        if (fs::exists(p)) return p.string();
+    }
+    return "";
 }
 
 }  // namespace tev

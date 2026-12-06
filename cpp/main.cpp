@@ -8,8 +8,9 @@
 //   teveration probe --model DIR --ref DIR [--repeat N [--alternate]]     (parity against tensors dumped from the PyTorch
 //                                                  model, and whether repeated runs give the same bits)
 //
-// --model is a one-file model (Teveration-1-small / -balanced / -high.gguf) or a folder that holds one; --quality
-// small|balanced|high picks the file in a folder (default balanced). A folder with the four parts (backbone, adapter, image,
+// --model is a one-file model (Teveration-2.gguf, -t2i, -fast, -t2i-fast) or a folder that holds one; --variant
+// full|t2i|fast|t2i-fast picks the file in a folder (default full; --quality is the old name and also takes Teveration 1's
+// small|balanced|high). --fast keeps 16-bit copies of the weights on the GPU (more GPU memory, same pictures, faster). A folder with the four parts (backbone, adapter, image,
 // mmproj) works too, and each part can be given on its own with --backbone / --adapter / --image-gguf / --mmproj.
 // --cpu keeps everything off the GPU, --threads N sets the CPU threads, --verbose shows the loaders' log.
 #include "png.h"
@@ -111,7 +112,7 @@ static Options options(const Args & a, bool need_vision) {
     std::string dir = a.get("model");
     // a one-file model: --model FILE, or a folder that holds Teveration-1-<quality>.gguf and not the four parts
     std::string one = fs::is_regular_file(dir) ? dir : "";
-    if (one.empty() && find_gguf(dir, "backbone").empty() && !a.has("backbone")) one = find_single(dir, a.get("quality", "balanced"));
+    if (one.empty() && find_gguf(dir, "backbone").empty() && !a.has("backbone")) one = find_single(dir, a.get("variant", a.get("quality", "full")));
     if (!one.empty()) {
         if (!is_single(one)) fail(one + " is not a one-file Teveration model");
         o.backbone = o.adapter = o.image = one;                  // each loader reads its own part of the file, nothing is unpacked
@@ -362,7 +363,14 @@ int main(int argc, char ** argv) {
             fprintf(stderr, "loaded in %.1f s (image part on %s)\n", now_s() - t0, m.net.backend_name().c_str());
             return serve(m, a.get("host", "127.0.0.1"), atoi(a.get("port", "8188").c_str()));
         }
-        if (a.cmd == "selftest") {
+        if (a.has("fast")) {                                    // read by Teveration::load
+#ifdef _WIN32
+        _putenv_s("TEVERATION_FAST", "1");
+#else
+        setenv("TEVERATION_FAST", "1", 1);
+#endif
+    }
+    if (a.cmd == "selftest") {
             // one fixed request; with --expect FILE (128 code indices, tests/selftest_codes.txt) the codes are compared with
             // the ones the reference build (CPU, Windows) chose. Other backends round differently and a code is a draw from
             // a distribution, so agreement is partial: about half on another backend, near zero for a broken build.

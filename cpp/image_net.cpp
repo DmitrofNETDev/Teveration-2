@@ -136,7 +136,7 @@ void ImageNet::load(const std::string & path, bool use_gpu, int n_threads) {
     tc = host("gen.tc");
     ada = host("head.ada");
     ada_f = host("head.ada_f");
-    dense_queries = host("gen.dense_queries");
+    if (has("gen.dense_queries")) dense_queries = host("gen.dense_queries");      // absent in a text-to-image-only file
     clip_pos = host("clip.positional_embedding");
     hidden = (int) z_in_b.size();
     dec_width = (int) get("decoder.ln_pre.weight")->ne[0];
@@ -268,7 +268,7 @@ static ggml_tensor * attention(ggml_context * c, ggml_tensor * qkv, int d, int h
 std::vector<float> ImageNet::decision_inputs(const std::vector<float> & state, int k_masked) const {
     std::vector<float> out((size_t) n_codes * hidden);
     const float * tck = tc.data() + (size_t) k_masked * hidden;
-    for (int i = 0; i < n_codes; i++) {
+    parallel_for(n_codes, [&](int i) {
         const float * s = state.data() + (size_t) i * code_dim;
         float * o = out.data() + (size_t) i * hidden;
         for (int h = 0; h < hidden; h++) {
@@ -277,7 +277,7 @@ std::vector<float> ImageNet::decision_inputs(const std::vector<float> & state, i
             for (int d = 0; d < code_dim; d++) acc += w[d] * s[d];
             o[h] = acc + z_pos[(size_t) i * hidden + h] + tck[h];
         }
-    }
+    });
     return out;
 }
 
@@ -324,6 +324,7 @@ std::vector<float> ImageNet::code_logits(const std::vector<float> & hq, const st
 
 std::vector<float> ImageNet::dense_inputs(const std::vector<float> & vis, int n) {
     Graph g;
+    if (dense_queries.empty()) fail("this model has no dense heads (a text-to-image-only file)");
     ggml_tensor * v = g.input(vis, hidden, n);
     ggml_tensor * q = g.input(dense_queries, hidden, n);
     return run(g, ggml_add(g.ctx, q, lin(g.ctx, v, get("dense_q_vis.weight"), get("dense_q_vis.bias"))));
@@ -467,8 +468,8 @@ std::vector<float> ImageNet::decode(const std::vector<int32_t> & codes, const st
     // the final 3 x 3 convolution over the three channels
     const std::vector<float> cw = host("decoder.conv_out.weight"), cbias = host("decoder.conv_out.bias");
     std::vector<float> out((size_t) 3 * size * size);
-    for (int o = 0; o < 3; o++)
-        for (int y = 0; y < size; y++)
+    parallel_for(3 * size, [&](int oy) {
+            const int o = oy / size, y = oy % size;
             for (int x = 0; x < size; x++) {
                 float acc = cbias[o];
                 for (int i = 0; i < 3; i++)
@@ -483,6 +484,7 @@ std::vector<float> ImageNet::decode(const std::vector<int32_t> & codes, const st
                     }
                 out[((size_t) o * size + y) * size + x] = acc;
             }
+    });
     return out;
 }
 

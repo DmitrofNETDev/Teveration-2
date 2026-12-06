@@ -1,4 +1,4 @@
-// Teveration 1: the whole model behind three calls. One forward pass of the backbone per image.
+// Teveration: the whole model behind three calls. One forward pass of the backbone per image.
 #pragma once
 
 #include "backbone.h"
@@ -48,6 +48,7 @@ struct Teveration {
     ClipBpe  bpe;
     clip_ctx * vision = nullptr;
     Options opt;
+    int fast_cache_mb = 0;                             // fast mode: GPU memory (MiB) allowed for 16-bit weight copies
 
     void load(const Options & o);
     ~Teveration();

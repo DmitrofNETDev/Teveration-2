@@ -1,0 +1,105 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index d45d9a4..565c4e1 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -1,4 +1,5 @@
+ #include "ggml-cuda.h"
++#include <unordered_map>
+ #include "ggml-impl.h"
+ #include "ggml-backend-impl.h"
+ 
+@@ -786,7 +787,75 @@ struct ggml_backend_cuda_buffer_context {
+     }
+ };
+ 
++
++// GGML_CUDA_WEIGHT_CACHE_MB=N: the cuBLAS route keeps the 16-bit copy of a quantized weight that it makes for a matrix
++// product, up to N MiB in all, and uses it again on the next product instead of converting the weight again. The copy
++// is made by the same conversion kernel, so products give the same bits; it costs GPU memory and saves the conversion.
++// Copies are dropped with the weight buffer they were made from.
++struct ggml_cuda_weight_cache_entry { void * ptr; size_t bytes; ggml_backend_buffer_t buffer; };
++static std::mutex ggml_cuda_weight_cache_mutex;
++static std::unordered_map<std::string, ggml_cuda_weight_cache_entry> ggml_cuda_weight_cache_map;
++static size_t ggml_cuda_weight_cache_used = 0;
++
++static size_t ggml_cuda_weight_cache_budget() {
++    static const size_t budget = [] {
++        const char * e = getenv("GGML_CUDA_WEIGHT_CACHE_MB");
++        return e ? (size_t) std::max(0LL, atoll(e)) * 1024 * 1024 : (size_t) 0;
++    }();
++    return budget;
++}
++
++static std::string ggml_cuda_weight_cache_key(const ggml_tensor * t, int device) {
++    char k[96];
++    snprintf(k, sizeof(k), "%d:%p:%zu:%d", device, t->data, ggml_nbytes(t), (int) t->type);
++    return k;
++}
++
++// the 16-bit copy of src0 (made now if there is room in the budget), or nullptr
++template <typename T, typename F>
++static const T * ggml_cuda_weight_cache_get(const ggml_tensor * src0, F convert, cudaStream_t stream) {
++    if (ggml_cuda_weight_cache_budget() == 0 || !src0->buffer ||
++            ggml_backend_buffer_get_usage(src0->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS || !ggml_is_contiguously_allocated(src0)) {
++        return nullptr;
++    }
++    const int device = ggml_cuda_get_device();
++    const std::string key = ggml_cuda_weight_cache_key(src0, device);
++    std::lock_guard<std::mutex> lock(ggml_cuda_weight_cache_mutex);
++    auto it = ggml_cuda_weight_cache_map.find(key);
++    if (it != ggml_cuda_weight_cache_map.end()) {
++        return (const T *) it->second.ptr;
++    }
++    const size_t bytes = (size_t) ggml_nelements(src0) * sizeof(T);
++    if (ggml_cuda_weight_cache_used + bytes > ggml_cuda_weight_cache_budget()) {
++        return nullptr;
++    }
++    void * ptr = nullptr;
++    if (cudaMalloc(&ptr, bytes) != cudaSuccess) {
++        (void) cudaGetLastError();
++        return nullptr;
++    }
++    convert(src0->data, (T *) ptr, ggml_nelements(src0), stream);
++    ggml_cuda_weight_cache_map[key] = {ptr, bytes, src0->buffer};
++    ggml_cuda_weight_cache_used += bytes;
++    return (const T *) ptr;
++}
++
++static void ggml_cuda_weight_cache_drop(ggml_backend_buffer_t buffer) {
++    std::lock_guard<std::mutex> lock(ggml_cuda_weight_cache_mutex);
++    for (auto it = ggml_cuda_weight_cache_map.begin(); it != ggml_cuda_weight_cache_map.end();) {
++        if (it->second.buffer == buffer) {
++            CUDA_CHECK(cudaDeviceSynchronize());
++            CUDA_CHECK(cudaFree(it->second.ptr));
++            ggml_cuda_weight_cache_used -= it->second.bytes;
++            it = ggml_cuda_weight_cache_map.erase(it);
++        } else {
++            ++it;
++        }
++    }
++}
++
+ static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
++    ggml_cuda_weight_cache_drop(buffer);
+     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+     delete ctx;
+ }
+@@ -1503,8 +1572,18 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
+     bool is_src0_cont_2 = ggml_is_contiguous_2(src0);
+     bool is_src1_cont_2 = ggml_is_contiguous_2(src1);
+ 
++    const cuda_t * src0_cached = nullptr;
++    if (src0->type != compute_type && traits::convert(src0->type) != nullptr) {
++        src0_cached = ggml_cuda_weight_cache_get<cuda_t>(src0, traits::convert(src0->type), main_stream);
++    }
+     if (src0->type == compute_type) {
+         src0_ptr = (const cuda_t *) src0->data;
++    } else if (src0_cached) {
++        const size_t src0_bs = ggml_blck_size(src0->type);
++        s01 *= src0_bs;
++        s02 *= src0_bs;
++        s03 *= src0_bs;
++        src0_ptr = src0_cached;
+     } else {
+         src0_alloc.alloc(ggml_nelements(src0));
+ 
