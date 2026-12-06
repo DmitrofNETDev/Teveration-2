@@ -1,4 +1,4 @@
-# the versions Teveration 1 was built and measured with (install the torch build for your CUDA first)
+# the versions Teveration 2 was built and measured with (install the torch build for your CUDA first)
 torch==2.7.1
 transformers==5.12.1
 tokenizers==0.22.2

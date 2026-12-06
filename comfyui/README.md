@@ -1,4 +1,4 @@
-# Teveration 1 for ComfyUI
+# Teveration 2 for ComfyUI
 
 Four nodes, category **Teveration**:
 
@@ -14,10 +14,10 @@ Four nodes, category **Teveration**:
 Copy this folder to `ComfyUI/custom_nodes/ComfyUI-Teveration`, together with the engine binding:
 
 ```bash
-git clone https://github.com/DmitrofNETDev/Teveration-1
+git clone https://github.com/DmitrofNETDev/Teveration-2
 mkdir ComfyUI/custom_nodes/ComfyUI-Teveration
-cp Teveration-1/comfyui/__init__.py ComfyUI/custom_nodes/ComfyUI-Teveration/
-cp Teveration-1/teveration/engine.py ComfyUI/custom_nodes/ComfyUI-Teveration/teveration_engine.py
+cp Teveration-2/comfyui/__init__.py ComfyUI/custom_nodes/ComfyUI-Teveration/
+cp Teveration-2/teveration/engine.py ComfyUI/custom_nodes/ComfyUI-Teveration/teveration_engine.py
 ```
 
 Restart ComfyUI. On first use the loader downloads the model (2.8 GB, to `ComfyUI/models/teveration`) and the engine for

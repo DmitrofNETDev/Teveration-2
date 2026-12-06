@@ -1,7 +1,7 @@
-"""Teveration 1 as a diffusers pipeline.
+"""Teveration 2 as a diffusers pipeline.
 
     from diffusers import DiffusionPipeline
-    pipe = DiffusionPipeline.from_pretrained("DmitrofNET/Teveration-1", custom_pipeline="DmitrofNET/Teveration-1", trust_remote_code=True)
+    pipe = DiffusionPipeline.from_pretrained("DmitrofNET/Teveration-2", custom_pipeline="DmitrofNET/Teveration-2", trust_remote_code=True)
     image = pipe("A lighthouse on a rocky cliff under a stormy sky.", seed=0).images[0]
     image = pipe(image=photo, task="ghibli").images[0]                 # hed, depth, colorize, anime, ghibli, watercolor
     maps = pipe.dense_predict(photo)                                   # {"seg", "depth", "normal"}
@@ -22,10 +22,10 @@ from teveration.engine import Teveration, local_model
 class TeverationPipeline(DiffusionPipeline):
     def __init__(self):
         super().__init__()
-        self._engine, self._device, self._model_dir, self._quality = None, "auto", None, "balanced"
+        self._engine, self._device, self._model_dir, self._quality = None, "auto", None, "full"
 
-    def set_device(self, device="auto", model_dir=None, quality="balanced"):
-        """device: auto, cuda, vulkan or cpu; quality: small, balanced or high (which adapter file)"""
+    def set_device(self, device="auto", model_dir=None, quality="full"):
+        """device: auto, cuda, vulkan or cpu; quality: full, t2i, fast or t2i-fast (which of the four files)"""
         self._device, self._model_dir, self._quality = device, model_dir, quality
         if self._engine is not None:
             self._engine.close()

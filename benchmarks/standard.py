@@ -94,10 +94,22 @@ class Randoms:
     """the random state [128, 64], its number of masked positions and the sampling draw [128] of request `number`"""
 
     def __init__(self, image_gguf):
-        import gguf
-        t = {x.name: x for x in gguf.GGUFReader(image_gguf).tensors if x.name in ("gen.mask_emb", "gen.codebook_std")}
-        self.mask = np.array(t["gen.mask_emb"].data, np.float32).reshape(-1)
-        self.cb = np.array(t["gen.codebook_std"].data, np.float32).reshape(-1, self.mask.shape[0])
+        # read with the package's own GGUF parser: gguf-py from pip does not know every tensor type of the files
+        import struct
+        from teveration.engine import gguf_header
+        h = gguf_header(image_gguf)
+        t = {}
+        for name, raw, off in h["tensors"]:
+            key = name.split(".", 1)[1] if name.startswith("img.") else name
+            if key not in ("gen.mask_emb", "gen.codebook_std"):
+                continue
+            nd = struct.unpack_from("<I", raw, 0)[0]
+            dims = struct.unpack_from(f"<{nd}Q", raw, 4)
+            typ = struct.unpack_from("<I", raw, 4 + 8 * nd)[0]
+            dt = {0: np.float32, 1: np.float16}[typ]
+            t[key] = np.fromfile(image_gguf, dt, int(np.prod(dims)), offset=h["data"] + off).astype(np.float32)
+        self.mask = t["gen.mask_emb"].reshape(-1)
+        self.cb = t["gen.codebook_std"].reshape(-1, self.mask.shape[0])
         assert self.cb.shape == (8192, 64), self.cb.shape
 
     def __call__(self, number):

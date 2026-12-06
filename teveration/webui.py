@@ -28,7 +28,7 @@ TASK_NAMES = {"hed": "Edge map to image", "depth": "Depth map to image", "colori
 
 PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Teveration 1</title>
+<title>Teveration 2</title>
 <style>
 :root { --bg:#f6f5f2; --panel:#fff; --ink:#1d1d1f; --soft:#6b6b70; --line:#dedcd6; --accent:#c2410c; --accent-ink:#fff; }
 @media (prefers-color-scheme: dark) { :root { --bg:#141416; --panel:#1e1e21; --ink:#ececee; --soft:#9a9aa2; --line:#303035; --accent:#f97316; --accent-ink:#141416; } }
@@ -65,7 +65,7 @@ figcaption a { color:var(--accent); text-decoration:none; }
 #msg { color:var(--soft); font-size:13px; margin-top:10px; min-height:18px; } #msg.err { color:#dc2626; }
 [hidden] { display:none !important; }
 </style></head><body>
-<header><h1>Teveration 1</h1><span id="status">loading…</span></header>
+<header><h1>Teveration 2</h1><span id="status">loading…</span></header>
 <nav><button data-tab="t2i" class="on">Text to image</button><button data-tab="i2i">Image to image</button><button data-tab="dense">Segmentation, depth, normals</button></nav>
 <main>
  <section class="panel">

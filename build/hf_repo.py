@@ -1,4 +1,4 @@
-"""Assemble the Hugging Face repository of Teveration 1 from this repository and a folder of GGUF files.
+"""Assemble the Hugging Face repository of Teveration 2 from this repository and a folder of GGUF files.
 
     python build/hf_repo.py --gguf gguf --out hf_repo
 
@@ -35,7 +35,7 @@ def main():
     os.makedirs(a.out, exist_ok=True)
     # the repository carries the one-file models only (build/gguf_single.py): from --single, or "gguf-single" next to --gguf
     single = a.single or os.path.join(os.path.dirname(os.path.abspath(a.gguf)), "gguf-single")
-    names = ("Teveration-1-small.gguf", "Teveration-1-balanced.gguf", "Teveration-1-high.gguf")
+    names = ("Teveration-2-small.gguf", "Teveration-2.gguf", "Teveration-2-high.gguf")
     src = single if all(os.path.exists(os.path.join(single, n)) for n in names) else None
     for f in sorted(os.listdir(a.out)):
         if f.endswith(".gguf"):
@@ -46,7 +46,7 @@ def main():
     write(os.path.join(a.out, "teveration_engine.py"), engine)
     # transformers: config + a one-tensor checkpoint + the model class
     write(os.path.join(a.out, "modeling_teveration.py"), read("teveration", "hf", "modeling_teveration.py"))
-    json.dump({"model_type": "teveration", "architectures": ["TeverationModel"], "engine_device": "auto", "quality": "balanced", "vision": True,
+    json.dump({"model_type": "teveration", "architectures": ["TeverationModel"], "engine_device": "auto", "quality": "full", "vision": True,
                "image_size": 512, "num_codes": 128, "codebook_size": 8192,
                "auto_map": {"AutoConfig": "modeling_teveration.TeverationConfig", "AutoModel": "modeling_teveration.TeverationModel"}},
               open(os.path.join(a.out, "config.json"), "w"), indent=2)

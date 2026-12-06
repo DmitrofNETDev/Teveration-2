@@ -1,13 +1,13 @@
 cff-version: 1.2.0
-message: "If you use Teveration 1, please cite it as below, together with the Jeveration paper it compresses."
-title: "Teveration 1: a ternary-backbone GGUF build of the Jeveration image model"
+message: "If you use Teveration 2, please cite it as below, together with the Jeveration paper it compresses."
+title: "Teveration 2: a ternary-backbone GGUF build of the Jeveration image model"
 type: software
 authors:
   - name: "DmitrofNET"
-version: "1.0.1"
-date-released: "2026-12-03"
-url: "https://github.com/DmitrofNETDev/Teveration-1"
-repository-code: "https://github.com/DmitrofNETDev/Teveration-1"
+version: "2.0.0"
+date-released: "2026-12-06"
+url: "https://github.com/DmitrofNETDev/Teveration-2"
+repository-code: "https://github.com/DmitrofNETDev/Teveration-2"
 license: "Apache-2.0"
 references:
   - type: article

@@ -1,13 +1,13 @@
 # License of the model files, figures and documentation
 
-The Teveration 1 model files (the `Teveration-1-*.gguf` files), the figures in `assets/` and `benchmarks/results/`, and
+The Teveration 2 model files (the `Teveration-2-*.gguf` files), the figures in `assets/` and `benchmarks/results/`, and
 the documentation are Copyright 2026 DmitrofNET and licensed under the
 [Creative Commons Attribution 4.0 International License](https://creativecommons.org/licenses/by/4.0/legalcode) (CC BY 4.0).
 
 You may copy, redistribute, convert, quantize, fine-tune and build on them, also commercially, as long as you give
 credit, link to the license and say what you changed. A sufficient credit line is:
 
-> Teveration 1 by DmitrofNET, https://github.com/DmitrofNETDev/Teveration-1
+> Teveration 2 by DmitrofNET, https://github.com/DmitrofNETDev/Teveration-2
 
 In a paper, cite it as given in `CITATION.cff`.
 
@@ -17,15 +17,18 @@ The model files are a compressed derivative of the works below. Each is licensed
 which permits derivative works under other terms provided its own conditions are met; this section and `NOTICE` are the
 required statement of origin and of changes.
 
-| File | Derived from | Change |
+| Part (in each file) | Derived from | Change |
 |---|---|---|
-| `Teveration-1-backbone-PTQ1_0.gguf`, ternary matrices and token embedding | Ternary Bonsai 2 4B (Prism ML), itself built from Qwen3.5-4B (Alibaba Cloud) | none: copied bit for bit from `Ternary-Bonsai-2-4B-PTQ1_0.gguf` |
-| `Teveration-1-backbone-PTQ1_0.gguf`, 225 small tensors | Qwen3.5-4B (Alibaba Cloud) | Bonsai's retrained norm gains and linear-attention state tensors replaced by Qwen's originals, reordered to the GGUF layout |
-| `Teveration-1-adapter-Q4_0.gguf`, `-Q6_mix.gguf`, `-Q8_0.gguf` | Jeveration LoRA (The Jeveration Authors), Qwen3.5-4B, Ternary Bonsai 2 4B | re-fitted in closed form to the ternary base at rank 512; factors rounded to 4 bits, 8 and 4 bits, or 8 bits |
-| `Teveration-1-image-Q4_0.gguf`, head and dense heads | Jeveration checkpoint `jeveration.pt` | matrices rounded to 4 or 8 bits; everything that depends only on the masked share folded into tables |
-| `Teveration-1-image-Q4_0.gguf`, decoder | Jeveration `source_decoder512.pt` | matrices rounded to 8 bits |
-| `Teveration-1-image-Q4_0.gguf`, text tower and codebook | CLIP ViT-L/14-336 text tower (OpenAI), TA-TiTok VQ-128 codebook (Bytedance) | text tower rounded to 4 bits, CLIP's vision tower removed, codebook unchanged |
-| `Teveration-1-mmproj-Q8_0.gguf` | Ternary Bonsai 2 4B (`Ternary-Bonsai-2-4B-mmproj-Q8_0.gguf`), the Qwen3.5-4B vision tower | none: renamed |
+| Backbone: ternary matrices and token table | Qwen3.5-4B (Alibaba Cloud), with the Jeveration LoRA (The Jeveration Authors) as the target | quantized here to ternary (PrismML's PTQ1_0 type, 1.75 bits per weight) by GPTQ in PrismML's Hadamard-rotated basis, fitted jointly with the low-rank path; tokens that contain Hangul or Arabic characters removed from the vocabulary |
+| Backbone: small tensors (norms, linear-attention state) | Qwen3.5-4B | reordered to the GGUF layout; two small matrices rounded to 8 bits |
+| Adapter (low-rank path) | Jeveration LoRA, Qwen3.5-4B | re-fitted to the ternary base at rank 256, factors rounded to 4 bits by GPTQ |
+| Image head and dense heads | Jeveration checkpoint `jeveration.pt` | head MLPs rounded to 2 bits, the rest to 4 bits (GPTQ); everything that depends only on the masked share folded into tables |
+| Decoder | Jeveration `source_decoder512.pt` | rounded to 4 bits (GPTQ); position tables 16 bits |
+| Text tower and codebook | CLIP ViT-L/14-336 text tower (OpenAI), TA-TiTok VQ-128 codebook (Bytedance) | text tower rounded to 4 bits (GPTQ), CLIP's vision tower removed, codebook 16 bits |
+| Vision tower (`Teveration-2.gguf`, `Teveration-2-fast.gguf` only) | the Qwen3.5-4B vision tower | rounded to 4 bits |
+
+The `-t2i` files leave out the vision tower, the dense heads and the decoder's image-conditioning layers. The `-fast`
+files are the same as the others with one metadata entry added (`teveration.fast`).
 
 The example inputs in `assets/inputs/` are from the Jeveration repository (Apache 2.0).
 

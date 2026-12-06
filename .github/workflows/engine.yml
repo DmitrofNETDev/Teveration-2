@@ -20,7 +20,7 @@ env:
   LLAMA_COMMIT: 43f31f400c66dd44ce52a044119db77c271fed06     # the fork commit the release was built and measured with
   CUDA_ARCHS: "75;80;86;89;90;120"
   VULKAN_VERSION: 1.4.313.2
-  MODEL_URL: https://huggingface.co/DmitrofNET/Teveration-1/resolve/main
+  MODEL_URL: https://huggingface.co/DmitrofNET/Teveration-2/resolve/main
 
 jobs:
   build:
@@ -118,7 +118,7 @@ jobs:
         run: |
           mkdir -p model
           export TEVERATION_HOME="$PWD/model/cache"
-          for f in Teveration-1-balanced.gguf; do
+          for f in Teveration-2.gguf; do
             if ! curl -sSfL --retry 5 -o "model/$f" "$MODEL_URL/$f"; then
               echo "::error title=selftest ${{ matrix.name }}::$f could not be downloaded from $MODEL_URL"
               exit 1

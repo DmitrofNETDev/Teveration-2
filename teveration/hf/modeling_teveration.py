@@ -1,7 +1,7 @@
-"""Teveration 1 as a transformers model.
+"""Teveration 2 as a transformers model.
 
     from transformers import AutoModel
-    model = AutoModel.from_pretrained("DmitrofNET/Teveration-1", trust_remote_code=True)
+    model = AutoModel.from_pretrained("DmitrofNET/Teveration-2", trust_remote_code=True)
     images = model.text_to_image(["A lighthouse on a rocky cliff under a stormy sky."], seed=0)     # uint8 [B, 512, 512, 3]
     images = model.image_to_image(photos, task="ghibli")
     maps = model.dense_predict(photos)                                                              # {"seg", "depth", "normal"}
@@ -21,7 +21,7 @@ except ImportError:
 class TeverationConfig(PretrainedConfig):
     model_type = "teveration"
 
-    def __init__(self, engine_device="auto", quality="balanced", vision=True, image_size=512, num_codes=128, codebook_size=8192, **kwargs):
+    def __init__(self, engine_device="auto", quality="full", vision=True, image_size=512, num_codes=128, codebook_size=8192, **kwargs):
         super().__init__(**kwargs)
         self.engine_device, self.quality, self.vision = engine_device, quality, vision
         self.image_size, self.num_codes, self.codebook_size = image_size, num_codes, codebook_size

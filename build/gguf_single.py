@@ -31,10 +31,12 @@ def text(s):
 
 def pack(folder, quality, out):
     names = dict(E.GGUF, adapter=E.ADAPTERS[quality])
-    heads = {p: E.gguf_header(os.path.join(folder, names[p])) for p in PARTS}
+    # the vision tower is optional: without it the file is a text-to-image-only model
+    parts = [p for p in PARTS if p != "mmproj" or os.path.exists(os.path.join(folder, names[p]))]
+    heads = {p: E.gguf_header(os.path.join(folder, names[p])) for p in parts}
     align, version = heads["backbone"]["align"], heads["backbone"]["version"]
     kv, tensors, offset, plan = [], [], 0, []
-    for p in PARTS:
+    for p in parts:
         h = heads[p]
         assert h["align"] == align and h["version"] == version, f"{p}: alignment or GGUF version differs from the backbone"
         size = h["size"] - h["data"]

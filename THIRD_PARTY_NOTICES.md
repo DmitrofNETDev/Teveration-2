@@ -1,6 +1,6 @@
 # Third-party notices
 
-Teveration 1 is built from the works below. All are licensed under the Apache License, Version 2.0 (the text is in
+Teveration 2 is built from the works below. All are licensed under the Apache License, Version 2.0 (the text is in
 `LICENSE`). What was changed is listed in `LICENSE-WEIGHTS.md`.
 
 ## Jeveration

@@ -1,4 +1,4 @@
-"""Teveration 1 in Python: a thin binding of the C++ engine (libteveration), which runs the GGUF files.
+"""Teveration 2 in Python: a thin binding of the C++ engine (libteveration), which runs the GGUF files.
 
     from teveration import Teveration
     tev = Teveration()                                   # downloads the model and the engine on first use
@@ -6,8 +6,10 @@
     images = tev.image_to_image(pictures, "colorize")    # tasks: hed, depth, colorize, anime, ghibli, watercolor
     maps = tev.dense_predict(pictures)                   # {"seg", "depth", "normal"}
 
-The weights stay packed in memory (ternary backbone, 4-bit adapter and head), so the model needs about its file size in
-RAM or VRAM, on any GPU the engine has a backend for (CUDA, Vulkan, Metal) or on the CPU.
+The weights stay packed in memory (ternary backbone, 4-bit adapter, 2- and 4-bit image network), so the model needs about
+its file size in RAM or VRAM, on any GPU the engine has a backend for (CUDA, Vulkan, Metal) or on the CPU. Four files:
+Teveration-2.gguf (every feature), Teveration-2-t2i.gguf (text-to-image only) and their fast versions, which keep 16-bit
+copies of the weights on an NVIDIA GPU: more GPU memory, the same pictures, faster.
 """
 import ctypes
 import json
@@ -19,11 +21,11 @@ import zipfile
 
 import numpy as np
 
-VERSION = "1.0.1"
-HF_REPO = "DmitrofNET/Teveration-1"
-GH_RELEASE = f"https://github.com/DmitrofNETDev/Teveration-1/releases/download/v{VERSION}/"
+VERSION = "2.0.0"
+HF_REPO = "DmitrofNET/Teveration-2"
+GH_RELEASE = f"https://github.com/DmitrofNETDev/Teveration-2/releases/download/v{VERSION}/"
 GGUF = {"backbone": "Teveration-1-backbone-PTQ1_0.gguf", "image": "Teveration-1-image-Q4_0.gguf", "mmproj": "Teveration-1-mmproj-Q8_0.gguf"}
-# the low-rank path comes in three precisions; the rest of the model is the same
+# a folder with the four parts (Teveration 1 layout); Teveration 2 ships one-file models only
 ADAPTERS = {"small": "Teveration-1-adapter-Q4_0.gguf", "balanced": "Teveration-1-adapter-Q6_mix.gguf", "high": "Teveration-1-adapter-Q8_0.gguf"}
 I2I_TASKS = ("hed", "depth", "colorize", "anime", "ghibli", "watercolor")
 NYU13 = ("bed", "books", "ceiling", "chair", "floor", "furniture", "objects", "picture", "sofa", "table", "tv", "wall", "window")
@@ -48,15 +50,15 @@ def _download(url, path, what):
     os.replace(tmp, path)
 
 
-def locate_model(model=None, vision=True, quality="balanced"):
-    """-> (path, quality): the one-file model, or a folder with the four parts. model: a one-file model
-    (Teveration-1-<quality>.gguf), a folder that holds one, a folder with the four parts, or None: then the one-file model of
-    this quality is downloaded from Hugging Face."""
+def locate_model(model=None, vision=True, quality="full"):
+    """-> (path, variant): the one-file model, or a folder with the four parts. model: a one-file model
+    (Teveration-2.gguf, -t2i, -fast, -t2i-fast), a folder that holds one, a folder with the four parts, or None: then the
+    file of this variant (full, t2i, fast, t2i-fast) is downloaded from Hugging Face."""
     model = model or os.environ.get("TEVERATION_MODEL")
     if model and os.path.isfile(model):
-        return model, _kv_get(gguf_header(model), "single.quality") or quality
+        return model, quality
     if model and os.path.isdir(model):
-        names = [n for k, n in list(GGUF.items()) + [("adapter", ADAPTERS[quality])] if vision or k != "mmproj"]
+        names = [n for k, n in list(GGUF.items()) + [("adapter", ADAPTERS.get(quality, ADAPTERS["balanced"]))] if vision or k != "mmproj"]
         if all(os.path.exists(os.path.join(model, n)) for n in names):
             return model, quality
     if model is None:
@@ -71,7 +73,7 @@ def locate_model(model=None, vision=True, quality="balanced"):
     return path, quality
 
 
-def resolve_model(model=None, vision=True, quality="balanced"):
+def resolve_model(model=None, vision=True, quality="full"):
     """-> (folder with the model's four parts, quality): for engines older than 1.0.1, which cannot read a one-file model in
     place. The parts of a one-file model are written to the cache."""
     path, quality = locate_model(model, vision, quality)
@@ -85,15 +87,17 @@ def reads_single(lib):
         return m.find(b"tev_load_file") >= 0
 
 
-def find_model(folder=None, vision=True, quality="balanced"):
+def find_model(folder=None, vision=True, quality="full"):
     """the folder that holds the model's parts for the engine; a missing model is downloaded from Hugging Face"""
     return resolve_model(folder, vision, quality)[0]
 
 
 # ---- one-file models ---------------------------------------------------------------------------------------------------------
-# Teveration-1-<quality>.gguf holds the four parts in one GGUF: the backbone's metadata and tensors under their own names, the
+# A one-file model holds the four parts in one GGUF: the backbone's metadata and tensors under their own names, the
 # other parts under a prefix (metadata "part.<part>.", tensors PART_PREFIX), and "single.<part>.*" says where each part's data is.
-SINGLE = {"small": "Teveration-1-small.gguf", "balanced": "Teveration-1-balanced.gguf", "high": "Teveration-1-high.gguf"}
+# the four files of Teveration 2 (the fast ones say so in their metadata: teveration.fast = true)
+SINGLE = {"full": "Teveration-2.gguf", "t2i": "Teveration-2-t2i.gguf", "fast": "Teveration-2-fast.gguf", "t2i-fast": "Teveration-2-t2i-fast.gguf"}
+VARIANTS = tuple(SINGLE)
 PART_PREFIX = {"backbone": "", "image": "img.", "adapter": "adp.", "mmproj": "mmp."}
 _SCALAR = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
 
@@ -206,7 +210,7 @@ def unpack_single(path, vision=True):
     st = os.stat(path)
     root = os.path.join(cache_dir(), "parts")
     folder = os.path.join(root, f"{os.path.basename(path)[:-5]}-{st.st_size:x}-p{st.st_mtime_ns:x}")
-    names = dict(GGUF, adapter=ADAPTERS[quality])
+    names = dict(GGUF, adapter=ADAPTERS.get(quality, ADAPTERS["balanced"]))
     todo = [p for p in PART_PREFIX if (vision or p != "mmproj") and not os.path.exists(os.path.join(folder, names[p]))]
     if not todo:
         return folder, quality
@@ -342,13 +346,18 @@ def _as_images(x, size=None):
 
 
 class Teveration:
-    def __init__(self, model=None, device="auto", threads=0, vision=True, quality="balanced", lib=None):
-        """model: a Teveration-1-<quality>.gguf file or a folder with one (default: download to the cache); device: auto, cuda,
-        vulkan or cpu; vision: load the vision tower too (needed for image_to_image and dense_predict, about 0.4 GB);
-        quality: small (2.6 GB), balanced (2.8 GB) or high (3.1 GB): the precision of the low-rank path. A file given as
-        model decides the quality itself."""
-        assert quality in ADAPTERS, f"quality must be one of {tuple(ADAPTERS)}"
-        self.path, self.quality = locate_model(model, vision, quality)
+    def __init__(self, model=None, device="auto", threads=0, vision=True, variant="full", lib=None, fast=None, quality=None):
+        """model: a Teveration-2*.gguf file or a folder with one (default: download to the cache); device: auto, cuda,
+        vulkan or cpu; vision: load the vision tower too (needed for image_to_image and dense_predict, about 0.2 GB);
+        variant: full (1.83 GB, every feature), t2i (1.61 GB, text-to-image only), fast or t2i-fast (the same files with
+        16-bit weight copies kept on an NVIDIA GPU: faster, the same pictures, more GPU memory); a file given as model
+        decides it itself. fast: True / False overrides the file's choice. quality: the old name of variant."""
+        variant = quality if quality in SINGLE else variant
+        assert variant in SINGLE or quality in ADAPTERS, f"variant must be one of {VARIANTS}"
+        if fast is not None:
+            os.environ["TEVERATION_FAST"] = "1" if fast else "0"
+        self.path, self.quality = locate_model(model, vision and "t2i" not in variant, variant)
+        self.variant = self.quality
         self.lib = L = self._open(lib, device)
         c, u8p, i32p, f32p = ctypes.c_char_p, ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_float)
         L.tev_load.restype = ctypes.c_void_p

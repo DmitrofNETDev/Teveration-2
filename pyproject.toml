@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "teveration"
-version = "1.0.1"
-description = "Teveration 1: the Jeveration image model as GGUF with a ternary backbone (text-to-image, image-to-image, dense prediction)"
+version = "2.0.0"
+description = "Teveration 2: the Jeveration image model as one 1.83 GB GGUF with a ternary backbone (text-to-image, image-to-image, dense prediction)"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "Apache-2.0" }
@@ -18,8 +18,8 @@ hub = ["huggingface_hub"]
 dev = ["pytest", "torch", "gguf"]
 
 [project.urls]
-Repository = "https://github.com/DmitrofNETDev/Teveration-1"
-Model = "https://huggingface.co/DmitrofNET/Teveration-1"
+Repository = "https://github.com/DmitrofNETDev/Teveration-2"
+Model = "https://huggingface.co/DmitrofNET/Teveration-2"
 
 [project.scripts]
 teveration-py = "teveration.__main__:main"

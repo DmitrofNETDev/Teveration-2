@@ -1,6 +1,6 @@
 """Command line of the Python package (the engine has its own, `teveration`, with the same tasks and a server).
 
-    python -m teveration download [--quality balanced]        fetch the GGUF files and the engine for this machine
+    python -m teveration download [--variant full]        fetch the GGUF files and the engine for this machine
     python -m teveration info
     python -m teveration t2i "A lighthouse under a stormy sky." [more prompts] [--seed 0] [--out out]
     python -m teveration i2i colorize photo.jpg [--caption "..."] [--out out]      tasks: hed depth colorize anime ghibli watercolor
@@ -8,7 +8,7 @@
     python -m teveration serve [--port 8188]                                      OpenAI images API (runs the engine's server)
     python -m teveration webui [--port 7860]                                      a web page for every task; the model stays loaded
 
-Common options: --model FILE (a Teveration-1-<quality>.gguf, or a folder with one),--device auto|cuda|vulkan|cpu, --quality small|balanced|high.
+Common options: --model FILE (a Teveration-2*.gguf, or a folder with one), --device auto|cuda|vulkan|cpu, --variant full|t2i|fast|t2i-fast, --fast.
 """
 import argparse
 import os
@@ -37,7 +37,8 @@ def main():
     ap = argparse.ArgumentParser(prog="python -m teveration", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", default=None)
     ap.add_argument("--device", default="auto", choices=("auto", "cuda", "vulkan", "cpu"))
-    ap.add_argument("--quality", default="balanced", choices=tuple(ADAPTERS))
+    ap.add_argument("--variant", "--quality", dest="quality", default="full", choices=tuple(engine.SINGLE))
+    ap.add_argument("--fast", action="store_true", help="16-bit weight copies on the GPU: faster, same pictures, more GPU memory")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("download")
     sub.add_parser("info")
@@ -74,18 +75,18 @@ def main():
         if not engine.reads_single(lib):                 # an engine before 1.0.1 takes the four parts
             folder, quality = engine.resolve_model(folder, True, quality)
         exe = os.path.join(os.path.dirname(lib), "teveration.exe" if os.name == "nt" else "teveration")
-        cmd = [exe, "serve", "--model", folder, "--quality", quality, "--host", a.host, "--port", str(a.port)] + (["--cpu"] if a.device == "cpu" else [])
+        cmd = [exe, "serve", "--model", folder, "--variant", quality, "--host", a.host, "--port", str(a.port)] + (["--cpu"] if a.device == "cpu" else []) + (["--fast"] if a.fast else [])
         sys.exit(subprocess.call(cmd))
     if a.cmd == "webui":
         import time
         from . import webui
         webui.quiet((2,))                              # no engine messages; the only line printed is the page's address
         t0 = time.time()
-        tev = Teveration(a.model, a.device, quality=a.quality)
+        tev = Teveration(a.model, a.device, variant=a.quality, fast=a.fast or None)
         webui.serve(tev, a.host, a.port, time.time() - t0)
         return
     from PIL import Image
-    tev = Teveration(a.model, a.device, vision=a.cmd != "t2i", quality=a.quality)
+    tev = Teveration(a.model, a.device, vision=a.cmd != "t2i", variant=a.quality, fast=a.fast or None)
     if a.cmd == "t2i":
         _save(tev.text_to_image(a.prompt, seed=a.seed), a.out, "t2i")
     elif a.cmd == "i2i":

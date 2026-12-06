@@ -1,4 +1,4 @@
-"""ComfyUI nodes for Teveration 1.
+"""ComfyUI nodes for Teveration 2.
 
 Install: copy (or clone) this folder into ComfyUI/custom_nodes/ComfyUI-Teveration and restart ComfyUI. On first use the
 nodes download the model (2.8 GB, into ComfyUI/models/teveration) and the engine for this machine. Nothing else is needed:

@@ -22,7 +22,7 @@ concurrency:
 env:
   LLAMA_REPO: https://github.com/PrismML-Eng/llama.cpp
   LLAMA_COMMIT: 43f31f400c66dd44ce52a044119db77c271fed06
-  MODEL_URL: https://huggingface.co/DmitrofNET/Teveration-1/resolve/main
+  MODEL_URL: https://huggingface.co/DmitrofNET/Teveration-2/resolve/main
   GH_TOKEN: ${{ github.token }}
 
 jobs:
@@ -38,7 +38,7 @@ jobs:
           for f in docs/releases/v*.md; do
             tag="$(basename "$f" .md)"
             if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-              gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --title "Teveration 1, engine ${tag#v}" --notes-file "$f"
+              gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --title "Teveration 2, engine ${tag#v}" --notes-file "$f"
               echo "::notice title=notes::$tag updated"
             fi
           done
@@ -91,7 +91,7 @@ jobs:
         if: ${{ !matrix.cross }}
         run: |
           mkdir -p model
-          f=Teveration-1-balanced.gguf
+          f=Teveration-2.gguf
           [ -f tests/selftest_codes.txt ] || exit 0
           curl -sSfL --retry 5 -o "model/$f" "$MODEL_URL/$f"
           set +e
@@ -108,7 +108,7 @@ jobs:
         continue-on-error: true
         run: |
           mkdir -p model
-          f=Teveration-1-balanced.gguf
+          f=Teveration-2.gguf
           curl -sSfL --retry 5 -o "model/$f" "$MODEL_URL/$f"
           build/teveration selftest --model "model/$f" --expect tests/selftest_codes.txt --out selftest_gpu > selftest_gpu.log 2>&1 || true
           echo "::notice title=selftest macos metal::$(grep -E 'backend|agreement|selftest|error' selftest_gpu.log | grep -v '^codes' | tr '\n' ' ' | head -c 600)"
