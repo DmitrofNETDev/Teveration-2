@@ -1,14 +1,8 @@
 {
- "protocol": {
-  "t2i_images": 32,
-  "i2i_images": 8,
-  "dense_images": 4,
-  "gpu": "NVIDIA GeForce RTX 4070"
- },
  "quality": {
   "Jeveration (original)": {
    "t2i_images": 32,
-   "t2i_clip_text": 0.3213287591934204,
+   "t2i_clip_text": 0.3213239908218384,
    "t2i_clip_to_ref": 1.0,
    "t2i_clip_to_ref_min": 0.9999998807907104,
    "t2i_psnr_to_ref": 138.13080360867912,
@@ -59,299 +53,121 @@
    "depth_rel_diff": 0.0,
    "normal_angle_deg": 0.007803942426107824
   },
-  "Teveration 1 small": {
-   "t2i_images": 32,
-   "t2i_clip_text": 0.3160281777381897,
-   "t2i_clip_to_ref": 0.9609737396240234,
-   "t2i_clip_to_ref_min": 0.8924240469932556,
-   "t2i_psnr_to_ref": 15.984395477061975,
-   "t2i_code_kl": 0.7938981110824492,
-   "t2i_same_codes": 0.201171875,
-   "i2i_images": 8,
-   "i2i_clip_to_ref": 0.9730374813079834,
-   "i2i_clip_to_ref_min": 0.9275524020195007,
-   "i2i_psnr_to_ref": 19.813808862864438,
-   "i2i_per_task": {
-    "hed:hed_puppy": [
-     0.979,
-     17.3
-    ],
-    "hed:hed_tulips": [
-     0.992,
-     20.1
-    ],
-    "depth:depth_pancakes": [
-     0.99,
-     13.6
-    ],
-    "colorize:gray_burger": [
-     0.975,
-     27.0
-    ],
-    "colorize:gray_pancakes": [
-     0.992,
-     27.0
-    ],
-    "anime:photo_boathouse": [
-     0.928,
-     17.7
-    ],
-    "ghibli:photo_pine": [
-     0.968,
-     17.9
-    ],
-    "watercolor:photo_snowcabin": [
-     0.961,
-     17.9
-    ]
-   },
-   "i2i_code_kl": 2.5608048747085608,
-   "i2i_same_codes": 0.205078125,
-   "dense_images": 4,
-   "seg_agreement": 0.9607249945402145,
-   "depth_rel_diff": 0.03694570157676935,
-   "normal_angle_deg": 8.831704139709473
-  },
   "Teveration 1 balanced": {
    "t2i_images": 32,
-   "t2i_clip_text": 0.32319122552871704,
-   "t2i_clip_to_ref": 0.9645581245422363,
-   "t2i_clip_to_ref_min": 0.8512206077575684,
-   "t2i_psnr_to_ref": 16.496453113360587,
-   "t2i_code_kl": 0.5577238311309188,
-   "t2i_same_codes": 0.260498046875,
+   "t2i_clip_text": 0.3223450779914856,
+   "t2i_clip_to_ref": 0.9632121324539185,
+   "t2i_clip_to_ref_min": 0.8943790197372437,
+   "t2i_psnr_to_ref": 16.41340376193921,
+   "t2i_code_kl": 0.5550037994953599,
+   "t2i_same_codes": 0.265869140625,
    "i2i_images": 8,
-   "i2i_clip_to_ref": 0.968909740447998,
-   "i2i_clip_to_ref_min": 0.9335451126098633,
-   "i2i_psnr_to_ref": 18.94284482819621,
+   "i2i_clip_to_ref": 0.9670620560646057,
+   "i2i_clip_to_ref_min": 0.9115560054779053,
+   "i2i_psnr_to_ref": 19.141105919108004,
    "i2i_per_task": {
     "hed:hed_puppy": [
-     0.98,
+     0.971,
      18.1
     ],
     "hed:hed_tulips": [
      0.988,
-     19.9
+     21.1
     ],
     "depth:depth_pancakes": [
-     0.994,
-     12.1
+     0.988,
+     11.6
     ],
     "colorize:gray_burger": [
-     0.937,
-     22.8
+     0.945,
+     23.1
     ],
     "colorize:gray_pancakes": [
+     0.981,
+     26.0
+    ],
+    "anime:photo_boathouse": [
+     0.912,
+     17.9
+    ],
+    "ghibli:photo_pine": [
      0.974,
-     25.5
+     17.6
     ],
-    "anime:photo_boathouse": [
-     0.934,
-     17.5
-    ],
-    "ghibli:photo_pine": [
+    "watercolor:photo_snowcabin": [
      0.978,
-     17.5
-    ],
-    "watercolor:photo_snowcabin": [
-     0.967,
-     18.2
+     17.9
     ]
    },
-   "i2i_code_kl": 1.9975855612450717,
-   "i2i_same_codes": 0.2822265625,
+   "i2i_code_kl": 2.0104400067103456,
+   "i2i_same_codes": 0.2724609375,
    "dense_images": 4,
-   "seg_agreement": 0.9657570272684097,
-   "depth_rel_diff": 0.024094921071082354,
-   "normal_angle_deg": 7.730892896652222
+   "seg_agreement": 0.9657683223485947,
+   "depth_rel_diff": 0.02393707213923335,
+   "normal_angle_deg": 7.76567530632019
   },
-  "original codes, Teveration decoder": {
+  "Teveration 2": {
    "t2i_images": 32,
-   "t2i_clip_text": 0.3216998279094696,
-   "t2i_clip_to_ref": 0.9992119073867798,
-   "t2i_clip_to_ref_min": 0.9963964223861694,
-   "t2i_psnr_to_ref": 42.02064534885581,
+   "t2i_clip_text": 0.320645272731781,
+   "t2i_clip_to_ref": 0.9644478559494019,
+   "t2i_clip_to_ref_min": 0.9140130281448364,
+   "t2i_psnr_to_ref": 16.853035008039978,
+   "t2i_code_kl": 0.3618864216678364,
+   "t2i_same_codes": 0.26416015625,
    "i2i_images": 8,
-   "i2i_clip_to_ref": 0.9993463754653931,
-   "i2i_clip_to_ref_min": 0.9990218877792358,
-   "i2i_psnr_to_ref": 45.94756925916652,
+   "i2i_clip_to_ref": 0.9752407073974609,
+   "i2i_clip_to_ref_min": 0.9553215503692627,
+   "i2i_psnr_to_ref": 20.766976479882587,
    "i2i_per_task": {
     "hed:hed_puppy": [
-     0.999,
-     46.8
+     0.978,
+     20.1
     ],
     "hed:hed_tulips": [
-     0.999,
-     48.6
+     0.989,
+     21.1
     ],
     "depth:depth_pancakes": [
-     0.999,
-     41.4
+     0.989,
+     18.1
     ],
     "colorize:gray_burger": [
-     0.999,
-     48.6
+     0.971,
+     24.7
     ],
     "colorize:gray_pancakes": [
-     1.0,
-     50.0
+     0.982,
+     25.6
     ],
     "anime:photo_boathouse": [
-     1.0,
-     44.8
+     0.96,
+     20.1
     ],
     "ghibli:photo_pine": [
-     1.0,
-     46.0
+     0.955,
+     18.5
     ],
     "watercolor:photo_snowcabin": [
-     0.999,
-     41.5
-    ]
-   }
-  },
-  "Teveration 1 high": {
-   "t2i_images": 32,
-   "t2i_clip_text": 0.32217979431152344,
-   "t2i_clip_to_ref": 0.9692164659500122,
-   "t2i_clip_to_ref_min": 0.920056164264679,
-   "t2i_psnr_to_ref": 16.706373971734337,
-   "t2i_code_kl": 0.4198659631239861,
-   "t2i_same_codes": 0.299072265625,
-   "i2i_images": 8,
-   "i2i_clip_to_ref": 0.9682188034057617,
-   "i2i_clip_to_ref_min": 0.9434037208557129,
-   "i2i_psnr_to_ref": 20.218341491564896,
-   "i2i_per_task": {
-    "hed:hed_puppy": [
-     0.966,
-     18.2
-    ],
-    "hed:hed_tulips": [
-     0.986,
-     21.7
-    ],
-    "depth:depth_pancakes": [
-     0.986,
-     16.2
-    ],
-    "colorize:gray_burger": [
-     0.946,
-     25.9
-    ],
-    "colorize:gray_pancakes": [
-     0.985,
-     26.2
-    ],
-    "anime:photo_boathouse": [
-     0.943,
-     17.3
-    ],
-    "ghibli:photo_pine": [
-     0.969,
-     18.0
-    ],
-    "watercolor:photo_snowcabin": [
-     0.964,
-     18.4
+     0.977,
+     17.9
     ]
    },
-   "i2i_code_kl": 1.2446497647337795,
-   "i2i_same_codes": 0.3232421875,
+   "i2i_code_kl": 1.4465734342587577,
+   "i2i_same_codes": 0.298828125,
    "dense_images": 4,
-   "seg_agreement": 0.9713632017374039,
-   "depth_rel_diff": 0.019579092506319284,
-   "normal_angle_deg": 6.547387957572937
+   "seg_agreement": 0.9726110547780991,
+   "depth_rel_diff": 0.019761282950639725,
+   "normal_angle_deg": 4.605719089508057
   }
  },
- "system": {
-  "Jeveration (original)": {
-   "load_s": 61.69133996963501,
-   "s_per_forward": 0.41924357414245605,
-   "gpu_gb": 11.432709632,
-   "note": "generator only, PyTorch, LoRA merged"
-  },
-  "Teveration 1 small": {
-   "quality": "small",
-   "backend": "CUDA0",
-   "load_s": 5.777042865753174,
-   "gpu_gb_text_to_image": 4.23828125,
-   "s_per_image": 0.17715734243392944,
-   "s_per_i2i": 0.3040640354156494,
-   "s_per_dense": 0.9051661491394043,
-   "gpu_gb": 4.7724609375,
-   "ram_gb": 2.317299712,
-   "threads": 6
-  },
+ "times": {
   "Teveration 1 balanced": {
-   "quality": "balanced",
-   "backend": "CUDA0",
-   "load_s": 5.0379509925842285,
-   "gpu_gb_text_to_image": 4.1943359375,
-   "s_per_image": 0.1776524782180786,
-   "s_per_i2i": 0.30004239082336426,
-   "s_per_dense": 0.9247040748596191,
-   "gpu_gb": 4.7265625,
-   "ram_gb": 2.315497472,
-   "threads": 6
+   "load_s": 4.1,
+   "t2i_s_per_pic": 0.403
   },
-  "Teveration 1 high": {
-   "quality": "high",
-   "backend": "CUDA0",
-   "load_s": 4.987344264984131,
-   "gpu_gb_text_to_image": 4.2021484375,
-   "s_per_image": 0.1732463240623474,
-   "s_per_i2i": 0.29878926277160645,
-   "s_per_dense": 0.910069465637207,
-   "gpu_gb": 4.732421875,
-   "ram_gb": 2.315845632,
-   "threads": 6
-  },
-  "Teveration 1 balanced, text-to-image only": {
-   "quality": "balanced",
-   "backend": "CUDA0",
-   "load_s": 4.661885499954224,
-   "gpu_gb_text_to_image": 3.857421875,
-   "s_per_image": 0.17474722862243652,
-   "gpu_gb": 3.98828125,
-   "ram_gb": 2.098991104,
-   "threads": 6
-  },
-  "Teveration 1 balanced, CPU only": {
-   "quality": "balanced",
-   "backend": "CPU",
-   "load_s": 1.8013052940368652,
-   "gpu_gb_text_to_image": 0.2646484375,
-   "s_per_image": 8.557481527328491,
-   "s_per_i2i": 13.597936153411865,
-   "s_per_dense": 16.549880504608154,
-   "gpu_gb": 0.361328125,
-   "ram_gb": 4.209410048,
-   "threads": 6
+  "Teveration 2": {
+   "load_s": 3.3,
+   "t2i_s_per_pic": 0.501
   }
- },
- "sizes": {
-  "original": {
-   "Qwen3.5-4B": 9319828096,
-   "jeveration.pt": 4007527327,
-   "decoder512.pt": 1220959746,
-   "source_decoder512.pt": 1251917483,
-   "CLIP ViT-L/14-336": 1711828444,
-   "TA-TiTok VQ-128": 1564268440
-  },
-  "files": {
-   "Teveration-1-backbone-PTQ1_0.gguf": 949550112,
-   "Teveration-1-image-Q4_0.gguf": 723575968,
-   "Teveration-1-mmproj-Q8_0.gguf": 366894624,
-   "Teveration-1-adapter-Q4_0.gguf": 548563968,
-   "Teveration-1-adapter-Q6_mix.gguf": 746744832,
-   "Teveration-1-adapter-Q8_0.gguf": 1036151808
-  },
-  "totals": {
-   "Teveration 1 small": 2588584672,
-   "Teveration 1 balanced": 2786765536,
-   "Teveration 1 high": 3076172512
-  },
-  "original_total": 19076329536
  }
 }

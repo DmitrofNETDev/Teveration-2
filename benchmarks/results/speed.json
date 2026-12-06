@@ -1,0 +1,119 @@
+{
+ "gpu": "NVIDIA GeForce RTX 4070, 12 GB, nothing else running",
+ "runs": [
+  {
+   "label": "new engine, full (free GPU)",
+   "load_s": 3.31,
+   "vram_load_mb": 1908,
+   "t2i_s": 0.2017,
+   "t2i_per_s": 4.96,
+   "i2i_s": 0.323,
+   "dense_s": 1.1002,
+   "dense_nan_runs": 0,
+   "vram_peak_mb": 2876
+  },
+  {
+   "label": "old engine, full (free GPU)",
+   "load_s": 1.92,
+   "vram_load_mb": 1908,
+   "t2i_s": 0.203,
+   "t2i_per_s": 4.93,
+   "i2i_s": 0.3415,
+   "dense_s": 1.0985,
+   "dense_nan_runs": 0,
+   "vram_peak_mb": 2892
+  },
+  {
+   "label": "new engine, T1 balanced (free GPU)",
+   "load_s": 3.37,
+   "vram_load_mb": 2820,
+   "t2i_s": 0.2084,
+   "t2i_per_s": 4.8,
+   "i2i_s": 0.3434,
+   "dense_s": 1.158,
+   "dense_nan_runs": 0,
+   "vram_peak_mb": 3758
+  },
+  {
+   "label": "new engine, full fast file",
+   "load_s": 2.61,
+   "vram_load_mb": 1908,
+   "t2i_s": 0.1765,
+   "t2i_per_s": 5.67,
+   "i2i_s": 0.3035,
+   "dense_s": 0.9865,
+   "dense_nan_runs": 0,
+   "vram_peak_mb": 11029
+  },
+  {
+   "label": "new engine, t2i",
+   "load_s": 2.27,
+   "vram_load_mb": 1702,
+   "t2i_s": 0.2,
+   "t2i_per_s": 5.0,
+   "vram_peak_mb": 2128
+  },
+  {
+   "label": "new engine, t2i fast file",
+   "load_s": 2.35,
+   "vram_load_mb": 1702,
+   "t2i_s": 0.1838,
+   "t2i_per_s": 5.44,
+   "vram_peak_mb": 10561
+  },
+  {
+   "label": "new engine, full + TEVERATION_FAST=1",
+   "load_s": 2.21,
+   "vram_load_mb": 1908,
+   "t2i_s": 0.1804,
+   "t2i_per_s": 5.54,
+   "i2i_s": 0.3036,
+   "dense_s": 0.9735,
+   "dense_nan_runs": 0,
+   "vram_peak_mb": 11033
+  }
+ ],
+ "bit_identical_to_reference": {
+  "new.npz": {
+   "t2i": true,
+   "i2i": true,
+   "depth": true,
+   "normal": true,
+   "seg": true
+  },
+  "new2.npz": {
+   "t2i": true,
+   "i2i": true,
+   "depth": true,
+   "normal": true,
+   "seg": true
+  },
+  "old2.npz": {
+   "t2i": true,
+   "i2i": true,
+   "depth": true,
+   "normal": true,
+   "seg": true
+  },
+  "fastfile.npz": {
+   "t2i": true,
+   "i2i": true,
+   "depth": true,
+   "normal": true,
+   "seg": true
+  },
+  "t2i.npz": {
+   "t2i": true
+  },
+  "t2ifast.npz": {
+   "t2i": true
+  },
+  "fastenv.npz": {
+   "t2i": true,
+   "i2i": true,
+   "depth": true,
+   "normal": true,
+   "seg": true
+  }
+ }
+}

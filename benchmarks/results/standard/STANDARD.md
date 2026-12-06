@@ -6,9 +6,11 @@ Run by `benchmarks/standard.py` on one RTX 4070. Higher is better except depth a
 |---|---|---|---|---|---|---|---|---|---|---|
 | Jeveration, as published in its paper | 0.740 | 28.06 | 78.24 | 67.7 | 0.267 | 0.898 | 24.2 | 0.880 | 0.802 | 0.937 |
 | Jeveration (original), this harness | 0.733 | 28.05 | 77.76 | 67.6 | 0.267 | 0.898 | 24.2 | 0.758 | 0.769 | 0.749 |
-| Teveration 1 small, this harness | 0.706 | 27.68 | 77.08 | 65.9 | 0.283 | 0.881 | 25.4 | 0.743 | 0.751 | 0.741 |
 | Teveration 1 balanced, this harness | 0.715 | 27.91 | 77.71 | 66.8 | 0.278 | 0.888 | 25.0 | 0.746 | 0.764 | 0.745 |
 | Teveration 1 high, this harness | 0.721 | 27.97 | 77.85 | 67.0 | 0.275 | 0.890 | 24.9 | 0.750 | 0.755 | 0.746 |
+| Teveration 2, this harness | 0.722 | 27.80 | 77.48 | 67.0 | 0.273 | 0.892 | 24.5 | 0.758 | 0.760 | 0.746 |
+
+The Teveration 1 rows are from its release. Per-request scores of every row: `original_*.json`, `balanced_*.json` and `high_*.json` (Teveration 1), `t2_*.json` (Teveration 2).
 
 ## Protocol
 
@@ -21,6 +23,20 @@ Run by `benchmarks/standard.py` on one RTX 4070. Higher is better except depth a
 
 ## Against the original, request by request
 
-- Teveration 1 small: geneval: mean difference -0.0298 (standard error 0.0077, n 2212); hps: mean difference -0.3736 (standard error 0.0330, n 3200); dpg: mean difference -0.6728 (standard error 0.3364, n 1065)
 - Teveration 1 balanced: geneval: mean difference -0.0190 (standard error 0.0072, n 2212); hps: mean difference -0.1382 (standard error 0.0315, n 3200); dpg: mean difference -0.0463 (standard error 0.3052, n 1065)
-- Teveration 1 high: geneval: mean difference -0.0127 (standard error 0.0071, n 2212); hps: mean difference -0.0820 (standard error 0.0302, n 3200); dpg: mean difference +0.0978 (standard error 0.3075, n 1065)
+- Teveration 2: geneval: mean difference -0.0127 (standard error 0.0071, n 2212); hps: mean difference -0.2545 (standard error 0.0318, n 3200); dpg: mean difference -0.2730 (standard error 0.3165, n 1065)
+
+Teveration 2 against Teveration 1, request by request:
+
+- against balanced: geneval: mean difference +0.0063 (standard error 0.0068); hps: -0.1162 (0.0324); dpg: -0.2267 (0.3087)
+- against high: geneval: +0.0000 (0.0066); hps: -0.1725 (0.0317); dpg: -0.3708 (0.2830)
+
+![geneval](standard_geneval.jpg)
+
+![hps](standard_hps.jpg)
+
+![dpg](standard_dpg.jpg)
+
+![i2i](standard_i2i.jpg)
+
+Rows from the top: original, Teveration 1 balanced, Teveration 1 high, Teveration 2 (image-to-image: the input first). Columns are requests spread evenly over each benchmark, not chosen.

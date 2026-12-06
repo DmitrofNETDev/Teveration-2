@@ -1,14 +1,61 @@
 # Changelog
 
-## Unreleased (engine for Teveration 2)
+## 2.0.0 (2026-12-06)
 
-- **Repeatable on CUDA.** The fork's MMQ kernels are not repeatable for any quantized type: about one dense prediction in
-  ten came back with NaN normals or wrong rows (40-run stress test on the 1.0.1 files: 3 to 7 bad runs). The ternary
-  backbone (`GGML_CUDA_PTQ1_0_MMQ_MAX_BATCH`, set to 0 by the runtime) and every other quantized type
-  (`cpp/patches/0004`, extends 0003) take the dequantize + cuBLAS route: 0 bad runs in 40.
-- **Smaller files, same math.** Position tables may be stored in F16: the vision tower casts its table to F32 before
-  interpolating (`cpp/patches/0005`), and the image net widens 1-D and position tensors stored in F16 to F32 on load.
-- The patch step treats every patch up to the last one that reverse-applies as applied (0004 changes 0003's lines).
+Teveration 2, the successor of Teveration 1. Same Jeveration model, same features, same interfaces.
+
+Model
+
+- One file instead of three qualities: `Teveration-2.gguf`, 1,828,939,744 bytes (1.83 GB). Teveration 1 balanced was
+  2,786,772,032 bytes; Teveration 2 is 34% smaller (958 MB less).
+- New `Teveration-2-t2i.gguf` (1.61 GB): text-to-image only, without the vision tower, the dense heads and the
+  image conditioning of the decoder. Its text-to-image output is bit-identical to the full file's. Image-to-image and
+  dense prediction stop with a clear error.
+- New fast files, `Teveration-2-fast.gguf` (1.83 GB) and `Teveration-2-t2i-fast.gguf` (1.61 GB):
+  the same weights with the engine's fast mode on, which keeps 16-bit copies of the quantized weights on the GPU: 14% more pictures per second for 8.0 GB more GPU memory, and the same pictures, bit for bit.
+- Backbone quantized here to ternary `PTQ1_0` (1.75 bits per weight) in a Hadamard-512 rotated basis, token table
+  included, instead of PrismML's Ternary Bonsai 2 4B. Vocabulary culled to the tokens the tokenizer can still produce for
+  the supported languages; template token ids remapped.
+- Image head in `Q2_0` (2.25 bits per weight) with GPTQ, attention qkv in 4 bits. Decoder and CLIP text tower in 4 bits
+  with GPTQ. Position tables and 1-D tensors in F16.
+- LoRA adapter at rank 256 in `Q4_0` (Teveration 1: rank 512, 4 to 8 bits). Vision tower in `Q4_0` (Teveration 1: `Q8_0`).
+- Closer to the original than Teveration 1 balanced: text-to-image similarity 0.964 (worst 0.914) against 0.963
+  (0.894), KL 0.362 against 0.555; image-to-image similarity 0.975 (0.955) against 0.967 (0.912), KL 1.447 against
+  2.010; segmentation 97.3% against 96.6%, depth 2.0% against 2.4%, normals 4.6° against 7.8°. CLIP text score 0.3206
+  against 0.3223.
+- Speed and memory on an RTX 4070:
+
+| | Load | GPU memory in use | Text-to-image, one picture | Image-to-image | Dense prediction (three maps) |
+|---|---|---|---|---|---|
+| Teveration 1 balanced (2.79 GB) | 3.4 s | 3.7 GB | 0.208 s | 0.343 s | 1.16 s |
+| `Teveration-2.gguf` | 3.3 s | 2.8 GB | 0.202 s | 0.323 s | 1.10 s |
+| `Teveration-2-t2i.gguf` | 2.3 s | 2.1 GB | 0.200 s | - | - |
+| `Teveration-2-fast.gguf` | 2.6 s | 10.8 GB | 0.176 s | 0.303 s | 0.99 s |
+| `Teveration-2-t2i-fast.gguf` | 2.4 s | 10.3 GB | 0.184 s | - | - |
+
+Engine
+
+- Quantized products on CUDA take the dequantize + cuBLAS route for these weights; the tensor-core kernels (MMQ) gave
+  run-to-run differences. 40 identical runs: 0 differing results, 0 NaN.
+- Fast mode: resident 16-bit copies of the quantized weights on the GPU (`cpp/patches/0006`), same bits. On with the
+  GGUF entry `teveration.fast` (the `-fast` files), `--fast`, `TEVERATION_FAST=1` or `Teveration(fast=True)`.
+- Input projection, sampling and the final convolution on up to 8 threads: same bits, about 25 ms less per picture.
+- F16 storage of position tables.
+- Loads text-to-image-only files.
+
+Known regressions
+
+- HPSv2.1 27.80 against Teveration 1 balanced's 27.91 (request by request -0.12, standard error 0.03). GenEval 0.722
+  (0.715) and DPG-Bench 77.48 (77.71, within the noise).
+- Korean and Arabic prompts are weaker: CLIP text score 0.102 (0.137) and 0.052 (0.106). English, Chinese, Japanese
+  and Russian are on par.
+- The decoder alone is less exact: 33.0 dB PSNR to the original's decoder (Teveration 1: 42.8 dB). Finished pictures
+  are still closer to the original.
+
+Removed
+
+- The three quality files of Teveration 1 (`small`, `balanced`, `high`). They stay available in the Teveration 1
+  repository.
 
 ## 1.0.1 (2026-12-03)
 

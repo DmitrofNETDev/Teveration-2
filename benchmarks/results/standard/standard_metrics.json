@@ -20,7 +20,7 @@
   "i2i_depth": 0.769240986217152,
   "i2i_colorize": 0.7487380151783951
  },
- "small": {
+ "teveration1_small": {
   "geneval": 0.7058596604341285,
   "pictures": 341,
   "correct_pictures": 0.6939421338155516,
@@ -41,7 +41,7 @@
   "i2i_depth": 0.7506388331438439,
   "i2i_colorize": 0.7413579710556975
  },
- "balanced": {
+ "teveration1_balanced": {
   "geneval": 0.7148161804212337,
   "pictures": 341,
   "correct_pictures": 0.7047920433996383,
@@ -62,7 +62,7 @@
   "i2i_depth": 0.7639840537152333,
   "i2i_colorize": 0.7450425953478328
  },
- "high": {
+ "teveration1_high": {
   "geneval": 0.7205783678988467,
   "pictures": 341,
   "correct_pictures": 0.711121157323689,
@@ -83,6 +83,27 @@
   "i2i_depth": 0.7550207904357015,
   "i2i_colorize": 0.7463359537956525
  },
+ "teveration2": {
+  "geneval": 0.7222931442080379,
+  "pictures": 341,
+  "correct_pictures": 0.711121157323689,
+  "hps": 27.796771687222645,
+  "dpg": 77.48387932672138,
+  "prompts": 1065,
+  "miou": 67.01277591369359,
+  "pixel_acc": 84.47806030100735,
+  "depth_abs": 0.27283070747380894,
+  "depth_rel": 0.10894416403992534,
+  "delta1": 0.892090099272239,
+  "normal_mean": 24.522738272122215,
+  "normal_median": 18.954966772663603,
+  "normal_within_11": 0.3108352792172495,
+  "normal_within_22": 0.5706551461436806,
+  "normal_within_30": 0.6918040602160006,
+  "i2i_hed": 0.7575490843187074,
+  "i2i_depth": 0.7600030759212908,
+  "i2i_colorize": 0.7456280101596452
+ },
  "paper": {
   "geneval": 0.74,
   "hps": 28.06,
@@ -102,5 +123,6 @@
   "DPG-Bench: official questions and scoring rule with the mPLUG VQA model, four pictures per prompt.",
   "NYUv2: the 654 test pictures at 288 x 384 with 13 classes (the multi-task version of the set); mIoU from the confusion matrix of the whole set, depth and normals over valid pixels.",
   "Image-to-image: 341 COCO val2017 photos with their first caption. The condition (HED edges, Depth Anything V2 depth, grey picture) is computed from the photo; the output's structure is compared with the photo's. The paper's own held-out set and its paired style targets are not published, so its style PSNR is not measured."
- ]
+ ],
+ "note": "teveration1_* rows are from the Teveration 1 release; per-request files: original_*, small_*, balanced_*, high_* (Teveration 1) and t2_* (Teveration 2)"
 }
