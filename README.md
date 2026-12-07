@@ -20,14 +20,14 @@ not a selection; the rest are in [`benchmarks/results/`](benchmarks/results).
 
 The whole model is **one GGUF file**. `Teveration-2.gguf` does everything (text-to-image, image-to-image,
 segmentation, depth, normals). `Teveration-2-t2i.gguf` does text-to-image only and gives the same pictures as the full
-file, bit for bit. Both also come as fast versions: the same weights with the engine's fast mode on, which keeps 16-bit copies of the quantized weights on the GPU: 14% more pictures per second for 8.0 GB more GPU memory, and the same pictures, bit for bit.
+file, bit for bit. Both also come as fast versions for NVIDIA GPUs: 11.9 pictures per second for separate prompts, in 10.8 GB of GPU memory, so they fit a 12 GB card.
 
 | File | Download | GPU memory in use | Pictures per second | |
 |---|---|---|---|---|
 | [**Teveration-2.gguf**](https://huggingface.co/DmitrofNET/Teveration-2/resolve/main/Teveration-2.gguf?download=true) | 1.83 GB | 2.8 GB | 4.96 | every feature, least GPU memory (default) |
 | [Teveration-2-t2i.gguf](https://huggingface.co/DmitrofNET/Teveration-2/resolve/main/Teveration-2-t2i.gguf?download=true) | 1.61 GB | 2.1 GB | 5.00 | text-to-image only, least GPU memory |
-| [Teveration-2-fast.gguf](https://huggingface.co/DmitrofNET/Teveration-2/resolve/main/Teveration-2-fast.gguf?download=true) | 1.83 GB | 10.8 GB | 5.67 | every feature, fastest |
-| [Teveration-2-t2i-fast.gguf](https://huggingface.co/DmitrofNET/Teveration-2/resolve/main/Teveration-2-t2i-fast.gguf?download=true) | 1.61 GB | 10.3 GB | 5.44 | text-to-image only, fastest |
+| [Teveration-2-fast.gguf](https://huggingface.co/DmitrofNET/Teveration-2/resolve/main/Teveration-2-fast.gguf?download=true) | 1.83 GB | 10.8 GB | 11.9 | every feature, fastest |
+| [Teveration-2-t2i-fast.gguf](https://huggingface.co/DmitrofNET/Teveration-2/resolve/main/Teveration-2-t2i-fast.gguf?download=true) | 1.61 GB | 9.5 GB | 11.7 | text-to-image only, fastest |
 
 **With Python** (the file and the engine for your machine are downloaded on first use; no PyTorch needed):
 
@@ -52,7 +52,7 @@ What to expect:
   The rest of the GPU memory in the table is working memory.
 - **It stays loaded** for as long as the program runs: `serve`, a `Teveration()` object in Python, a ComfyUI session.
   A one-shot command such as `t2i` loads, writes its pictures and frees the GPU again.
-- **Speed.** About 0.20 s per 512 px picture on an RTX 4070 (5 pictures per second); 0.18 s with a fast file.
+- **Speed.** About 0.20 s per 512 px picture on an RTX 4070 (5 pictures per second); 0.084 s with a fast file (11.9 pictures per second, each prompt on its own).
 - **No GPU?** Add `--device cpu` (Python) or `--cpu` (executable): about 11 s per picture and 2.6 GB of RAM.
 - **Another file?** Name it with `--variant` (`full`, `t2i`, `fast`, `t2i-fast`) and it is downloaded like the default:
   `python -m teveration --variant t2i-fast t2i "..."`, or `Teveration(variant="t2i-fast")` in Python. A file you already
@@ -116,10 +116,10 @@ English, Chinese, Japanese and Russian are on par with Teveration 1. Korean and 
 | Teveration 1 balanced (2.79 GB) | 3.4 s | 3.7 GB | 0.208 s | 0.343 s | 1.16 s |
 | `Teveration-2.gguf` | 3.3 s | 2.8 GB | 0.202 s | 0.323 s | 1.10 s |
 | `Teveration-2-t2i.gguf` | 2.3 s | 2.1 GB | 0.200 s | - | - |
-| `Teveration-2-fast.gguf` | 2.6 s | 10.8 GB | 0.176 s | 0.303 s | 0.99 s |
-| `Teveration-2-t2i-fast.gguf` | 2.4 s | 10.3 GB | 0.184 s | - | - |
+| `Teveration-2-fast.gguf` | 3.5 s | 10.8 GB | 0.084 s | 0.181 s | 0.86 s |
+| `Teveration-2-t2i-fast.gguf` | 3.1 s | 9.5 GB | 0.085 s | - | - |
 
-Why four files and not two: here, speed costs GPU memory. The small files keep the weights packed on the GPU and unpack each matrix for every product. The fast files keep unpacked 16-bit copies of the weights resident, so that step is skipped: 14% more pictures per second for about 8.0 GB more GPU memory, with the same pictures, bit for bit. The fast mode takes the GPU memory that is free when the model loads, less a margin; on a card with less room it caches what fits and the rest runs as in the small files. The other way to go faster, the tensor-core kernels that read packed weights directly, needs no extra memory but changes results from run to run (and gave NaN normals in Teveration 1's dense maps), so no file uses it.
+Why four files and not two: here, speed costs GPU memory. The small files keep the weights packed on the GPU and unpack each matrix for every product. The fast files keep unpacked 16-bit copies of the weights on the GPU with the adapter added into them, so a layer's matrix is one product instead of three and nothing is unpacked; the packed originals stay in host memory, which the GPU reads once, to make the copies. The prompt and the 128 decision tokens go through the backbone in one pass instead of two, and the decoder and the CLIP text tower use fused attention. That is 11.9 pictures per second for separate prompts (0.084 s each, 90% within 0.089 s), in 10.8 GB of GPU memory with every feature in use and 9.5 GB for text-to-image only: a 12 GB card holds all of it. The arithmetic is rounded differently, so a seed gives another picture than with the small files, from the same distribution: KL to the original's codes 0.361 (small files 0.362), GenEval 0.715 (0.722), HPSv2.1 27.81 (27.80). Repeat runs give the same bits. The fast mode needs the GPU memory in the table free when the model loads; on a card with less room it caches what fits and the rest runs as in the small files. The other way to go faster, the tensor-core kernels that read packed weights directly, changes results from run to run (and gave NaN normals in Teveration 1's dense maps), so no file uses it.
 
 ### Image-to-image
 
@@ -301,7 +301,7 @@ The engine reads every part of the file in place ([docs/FORMAT.md](docs/FORMAT.m
 | Header and tokenizer | 12.0 MB | |
 
 `Teveration-2-t2i.gguf` leaves out the vision tower, the dense heads and the image conditioning of the decoder. Its
-text-to-image output is bit-identical to the full file's. The fast files: the same weights with the engine's fast mode on, which keeps 16-bit copies of the quantized weights on the GPU: 14% more pictures per second for 8.0 GB more GPU memory, and the same pictures, bit for bit.
+text-to-image output is bit-identical to the full file's. The fast files: the same weights with the engine's fast mode on (NVIDIA GPUs): 11.9 pictures per second, one prompt at a time, in 10.8 GB of GPU memory, so a 12 GB card holds them. Same quality; for a given seed the picture differs from the small files' (see [The four files](#the-four-files-speed-and-memory)).
 
 One picture is one forward pass of the backbone: the prompt, then a block of 128 decision tokens that are decided
 together, not one after another. The image head turns them into codes and the TA-TiTok decoder turns the codes into a
@@ -352,8 +352,8 @@ CMake applies the changes in [`cpp/patches`](cpp/patches) to the llama.cpp check
 
 What changed in the engine since Teveration 1: quantized products on CUDA take the dequantize + cuBLAS route, because
 the tensor-core kernels (MMQ) for these weights gave run-to-run differences; the fast mode keeps 16-bit copies of the
-quantized weights on the GPU ([`cpp/patches/0006`](cpp/patches)), so that route skips the unpacking and gives the same
-bits; the CPU stages (input projection, sampling, final convolution) run on up to 8 threads; position tables are stored
+quantized weights on the GPU with the adapter added in, the packed originals in host memory the GPU reads directly, and
+runs the prompt and the decision tokens in one pass ([`cpp/patches/0006` to `0010`](cpp/patches)); the CPU stages (input projection, sampling, final convolution) run on up to 8 threads; position tables are stored
 in F16; and the loader accepts text-to-image-only files.
 
 ### Rebuild the model
@@ -393,7 +393,7 @@ python benchmarks/run.py --sources sources --model gguf                     # ne
 - **The text-to-image-only files cannot do image-to-image or dense prediction.** They have no vision tower, no dense
   heads and no image conditioning in the decoder. Asking them for either stops with a clear error; use
   `Teveration-2.gguf` for those tasks.
-- **The fast files**: the same weights with the engine's fast mode on, which keeps 16-bit copies of the quantized weights on the GPU: 14% more pictures per second for 8.0 GB more GPU memory, and the same pictures, bit for bit.
+- **The fast files need an NVIDIA GPU** with about 10.8 GB free (9.5 GB for text-to-image only); with less they cache what fits and run slower. For a given seed their pictures differ from the small files' (other rounding, same quality).
 - **Repeat runs on CUDA**: 40 identical runs gave 0 differing results and 0 NaN. Quantized weights take the dequantize +
   cuBLAS route, because the faster tensor-core kernels gave run-to-run differences. Numbers:
   [`benchmarks/results/RESULTS.md`](benchmarks/results/RESULTS.md).

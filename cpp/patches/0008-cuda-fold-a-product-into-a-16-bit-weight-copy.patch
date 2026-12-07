@@ -1,0 +1,61 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -792,7 +792,7 @@
+ // product, up to N MiB in all, and uses it again on the next product instead of converting the weight again. The copy
+ // is made by the same conversion kernel, so products give the same bits; it costs GPU memory and saves the conversion.
+ // Copies are dropped with the weight buffer they were made from.
+-struct ggml_cuda_weight_cache_entry { void * ptr; size_t bytes; ggml_backend_buffer_t buffer; };
++struct ggml_cuda_weight_cache_entry { void * ptr; size_t bytes; ggml_backend_buffer_t buffer; bool f16; };
+ static std::mutex ggml_cuda_weight_cache_mutex;
+ static std::unordered_map<std::string, ggml_cuda_weight_cache_entry> ggml_cuda_weight_cache_map;
+ static size_t ggml_cuda_weight_cache_used = 0;
+@@ -835,7 +835,7 @@
+         return nullptr;
+     }
+     convert(src0->data, (T *) ptr, ggml_nelements(src0), stream);
+-    ggml_cuda_weight_cache_map[key] = {ptr, bytes, src0->buffer};
++    ggml_cuda_weight_cache_map[key] = {ptr, bytes, src0->buffer, std::is_same<T, half>::value};
+     ggml_cuda_weight_cache_used += bytes;
+     return (const T *) ptr;
+ }
+@@ -8622,8 +8622,39 @@
+     GGML_UNUSED(reg);
+ }
+ 
++// adds mul * delta (F32, contiguous, on the same device, as many elements as w) to the cached 16-bit copy of the weight w
++// (GGML_CUDA_WEIGHT_CACHE_MB); false if w has no F16 copy. Products that read the copy then see w + mul * delta.
++static __global__ void ggml_cuda_weight_cache_fold_kernel(half * w, const float * d, const float mul, const int64_t n) {
++    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    if (i < n) {
++        w[i] = __float2half(__half2float(w[i]) + mul * d[i]);
++    }
++}
++
++static bool ggml_backend_cuda_weight_cache_fold(const ggml_tensor * w, const ggml_tensor * delta, float mul) {
++    if (!w || !w->buffer || !delta || delta->type != GGML_TYPE_F32 || !ggml_is_contiguous(delta) ||
++            ggml_nelements(delta) != ggml_nelements(w) || !ggml_backend_buft_is_cuda(ggml_backend_buffer_get_type(w->buffer))) {
++        return false;
++    }
++    const int device = ((ggml_backend_cuda_buffer_context *) w->buffer->context)->device;
++    std::lock_guard<std::mutex> lock(ggml_cuda_weight_cache_mutex);
++    auto it = ggml_cuda_weight_cache_map.find(ggml_cuda_weight_cache_key(w, device));
++    if (it == ggml_cuda_weight_cache_map.end() || !it->second.f16) {
++        return false;
++    }
++    ggml_cuda_set_device(device);
++    const int64_t n = ggml_nelements(w);
++    ggml_cuda_weight_cache_fold_kernel<<<(unsigned) ((n + 255) / 256), 256>>>((half *) it->second.ptr, (const float *) delta->data, mul, n);
++    CUDA_CHECK(cudaGetLastError());
++    CUDA_CHECK(cudaDeviceSynchronize());
++    return true;
++}
++
+ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+     GGML_UNUSED(reg);
++    if (strcmp(name, "ggml_backend_cuda_weight_cache_fold") == 0) {
++        return (void *)ggml_backend_cuda_weight_cache_fold;
++    }
+     if (strcmp(name, "ggml_backend_comm_init") == 0) {
+         return (void *)ggml_backend_cuda_comm_init;
+     }

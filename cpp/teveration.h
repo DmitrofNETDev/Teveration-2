@@ -38,6 +38,10 @@ TEV_API const char * tev_backend(const tev_model * m);              /* where the
 /* out_rgb: 512 * 512 * 3 bytes. out_codes (optional): 128 int32. */
 TEV_API int tev_text_to_image(tev_model * m, const char * prompt, uint64_t seed, uint8_t * out_rgb, int32_t * out_codes);
 
+/* n prompts at once, picture i with seed + i: out_rgb n * 512 * 512 * 3 bytes, out_codes (optional) n * 128 int32. The
+ * same pictures as n calls of tev_text_to_image; a fast file decodes one picture while it generates the next. */
+TEV_API int tev_text_to_image_batch(tev_model * m, const char * const * prompts, int n, uint64_t seed, uint8_t * out_rgb, int32_t * out_codes);
+
 /* source: width * height * 3 bytes of any size (resized and centre-cropped to 512). task: hed, depth, colorize, anime,
  * ghibli or watercolor. caption: of the wanted picture, used by hed and depth (may be ""). */
 TEV_API int tev_image_to_image(tev_model * m, const uint8_t * source, int width, int height, const char * task, const char * caption,

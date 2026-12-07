@@ -31,7 +31,7 @@ static int guarded(F && f) {
 extern "C" {
 
 const char * tev_last_error(void) { return g_error.c_str(); }
-const char * tev_version(void) { return "2.0.0"; }
+const char * tev_version(void) { return "2.0.1"; }
 
 tev_model * tev_load(const char * backbone, const char * adapter, const char * image, const char * mmproj, int use_gpu, int threads) {
     tev_model * h = nullptr;
@@ -88,6 +88,18 @@ int tev_text_to_image(tev_model * m, const char * prompt, uint64_t seed, uint8_t
         const Image im = m->m.text_to_image(prompt, seed, nullptr, &codes);
         memcpy(out_rgb, im.rgb.data(), im.rgb.size());
         if (out_codes) memcpy(out_codes, codes.data(), codes.size() * sizeof(int32_t));
+    });
+}
+
+int tev_text_to_image_batch(tev_model * m, const char * const * prompts, int n, uint64_t seed, uint8_t * out_rgb, int32_t * out_codes) {
+    return guarded([&] {
+        std::vector<std::string> p(prompts, prompts + std::max(n, 0));
+        std::vector<std::vector<int32_t>> codes;
+        const std::vector<Image> im = m->m.text_to_image_batch(p, seed, &codes);
+        for (int i = 0; i < n; i++) {
+            memcpy(out_rgb + (size_t) i * im[i].rgb.size(), im[i].rgb.data(), im[i].rgb.size());
+            if (out_codes) memcpy(out_codes + (size_t) i * codes[i].size(), codes[i].data(), codes[i].size() * sizeof(int32_t));
+        }
     });
 }
 

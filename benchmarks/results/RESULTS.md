@@ -11,7 +11,7 @@ Measured on NVIDIA GeForce RTX 4070 with `benchmarks/run.py`: 32 text-to-image r
 | Teveration 2 | 1.83 GB | 0.3206 | 0.964 (0.914) | 0.975 (0.955) | 97.3% | 2.0% | 4.6 deg |
 | Teveration 2, text-to-image only | 1.61 GB | 0.3206 | 0.964 (0.914) | - | - | - | - |
 
-The text-to-image-only file gives the same output as the full file, bit for bit, so its text-to-image numbers are the full file's. The fast files give the same output as the small ones, bit for bit, so every quality number here holds for them too.
+The text-to-image-only file gives the same output as the full file, bit for bit, so its text-to-image numbers are the full file's. The fast files round differently, so their pictures for a given seed differ from the small files'; on this set: CLIP text score 0.3197, similarity 0.963 (0.886), KL 0.361, image-to-image KL 1.447, dense maps as the small files' (97.3% / 2.0% / 4.6 deg).
 
 Code-level and decoder detail:
 
@@ -49,12 +49,12 @@ Quantized products on CUDA take the dequantize + cuBLAS route; the tensor-core k
 | Teveration 1 balanced (2.79 GB) | 3.4 s | 3.7 GB | 0.208 s | 0.343 s | 1.16 s |
 | `Teveration-2.gguf` | 3.3 s | 2.8 GB | 0.202 s | 0.323 s | 1.10 s |
 | `Teveration-2-t2i.gguf` | 2.3 s | 2.1 GB | 0.200 s | - | - |
-| `Teveration-2-fast.gguf` | 2.6 s | 10.8 GB | 0.176 s | 0.303 s | 0.99 s |
-| `Teveration-2-t2i-fast.gguf` | 2.4 s | 10.3 GB | 0.184 s | - | - |
+| `Teveration-2-fast.gguf` | 3.5 s | 10.8 GB | 0.084 s | 0.181 s | 0.86 s |
+| `Teveration-2-t2i-fast.gguf` | 3.1 s | 9.5 GB | 0.085 s | - | - |
 
 One 512 x 512 picture each, the full picture (backbone, head and decoder), on an RTX 4070 with nothing else running. Dense prediction is three backbone passes (segmentation, depth, normals). GPU memory is the peak in use by the process. CPU only: about 11 s per picture and 2.6 GB of RAM.
 
-Why four files and not two: here, speed costs GPU memory. The small files keep the weights packed on the GPU and unpack each matrix for every product. The fast files keep unpacked 16-bit copies of the weights resident, so that step is skipped: 14% more pictures per second for about 8.0 GB more GPU memory, with the same pictures, bit for bit. The fast mode takes the GPU memory that is free when the model loads, less a margin; on a card with less room it caches what fits and the rest runs as in the small files. The other way to go faster, the tensor-core kernels that read packed weights directly, needs no extra memory but changes results from run to run (and gave NaN normals in Teveration 1's dense maps), so no file uses it.
+Why four files and not two: here, speed costs GPU memory. The small files keep the weights packed on the GPU and unpack each matrix for every product. The fast files keep unpacked 16-bit copies of the weights on the GPU with the adapter added into them, so a layer's matrix is one product instead of three and nothing is unpacked; the packed originals stay in host memory, which the GPU reads once, to make the copies. The prompt and the 128 decision tokens go through the backbone in one pass instead of two, and the decoder and the CLIP text tower use fused attention. That is 11.9 pictures per second for separate prompts (0.084 s each, 90% within 0.089 s), in 10.8 GB of GPU memory with every feature in use and 9.5 GB for text-to-image only: a 12 GB card holds all of it. The arithmetic is rounded differently, so a seed gives another picture than with the small files, from the same distribution: KL to the original's codes 0.361 (small files 0.362), GenEval 0.715 (0.722), HPSv2.1 27.81 (27.80). Repeat runs give the same bits. The fast mode needs the GPU memory in the table free when the model loads; on a card with less room it caches what fits and the rest runs as in the small files. The other way to go faster, the tensor-core kernels that read packed weights directly, changes results from run to run (and gave NaN normals in Teveration 1's dense maps), so no file uses it.
 
 ## Size
 

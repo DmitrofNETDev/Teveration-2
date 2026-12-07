@@ -49,6 +49,7 @@ struct Teveration {
     clip_ctx * vision = nullptr;
     Options opt;
     int fast_cache_mb = 0;                             // fast mode: GPU memory (MiB) allowed for 16-bit weight copies
+    bool pipeline = false;                             // fast mode on CUDA: batches decode picture i while picture i + 1 is generated
 
     void load(const Options & o);
     ~Teveration();
@@ -62,6 +63,10 @@ struct Teveration {
     Image text_to_image(const std::string & prompt, uint64_t seed, std::vector<float> * logits_out = nullptr,
                         std::vector<int32_t> * codes_out = nullptr, const std::vector<float> * state_in = nullptr,
                         const std::vector<float> * u_in = nullptr, bool decode = true);
+    // many prompts, picture i with seed + i: the same pictures as text_to_image one by one; in fast mode the decoder of one
+    // picture runs on its own thread and GPU stream while the next picture is generated
+    std::vector<Image> text_to_image_batch(const std::vector<std::string> & prompts, uint64_t seed,
+                                           std::vector<std::vector<int32_t>> * codes_out = nullptr);
     // image-to-image: source 512 x 512 RGB; task: hed, depth, colorize, anime, ghibli, watercolor; caption for hed / depth
     Image image_to_image(const Image & source, const std::string & task, const std::string & caption, uint64_t seed,
                          std::vector<float> * logits_out = nullptr, std::vector<int32_t> * codes_out = nullptr,
@@ -74,6 +79,8 @@ struct Teveration {
     // pieces, public for the tests
     std::vector<llama_token> t2i_tokens(const std::string & prompt) const;
     Image decode_codes(const std::vector<int32_t> & codes, const std::string & text, const Image * source = nullptr, int task = 0);
+    // the decoder with the text features already made (fast mode makes them while the backbone runs)
+    Image decode_features(const std::vector<int32_t> & codes, const std::vector<float> & tg, const Image * source = nullptr, int task = 0);
     std::vector<float> vision_tokens(const Image & im, int & gh, int & gw);
 };
 

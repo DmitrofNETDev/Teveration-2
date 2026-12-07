@@ -30,7 +30,9 @@ struct ImageNet {
 
     // ---- life cycle ---------------------------------------------------------------------------------------------------------
     // use_gpu: put the weights and the graphs on the first GPU backend ggml offers (CUDA, ROCm, Metal, Vulkan ...), else CPU
-    void load(const std::string & path, bool use_gpu, int n_threads);
+    // mapped (fast mode on CUDA, patch 0009): the quantized matrices go to host memory the GPU reads directly; the GPU keeps
+    // their 16-bit copies only
+    void load(const std::string & path, bool use_gpu, int n_threads, ggml_backend_buffer_type_t mapped = nullptr);
     ~ImageNet();
 
     // ---- generator side -----------------------------------------------------------------------------------------------------
@@ -48,8 +50,10 @@ struct ImageNet {
     std::vector<float> text_guidance(const std::vector<int32_t> & ids);
     // codes [n_codes] + text features (+ source image RGB in [0, 1], [3 * 512 * 512] channel-major, and its task id > 0)
     // -> image [3 * 512 * 512], channel-major, not clamped
+    // rgb_out: the last steps (pixels, 3 x 3 convolution, clamp, x 255, rounding) on the GPU too: -> [512 * 512 * 3]
+    // interleaved RGB rows with whole values 0..255 (fast mode)
     std::vector<float> decode(const std::vector<int32_t> & codes, const std::vector<float> & tg,
-                              const std::vector<float> * source = nullptr, int task = 0);
+                              const std::vector<float> * source = nullptr, int task = 0, bool rgb_out = false);
 
     // a weight as float32 on the host (any stored type)
     std::vector<float> host(const std::string & name) const;
@@ -58,20 +62,30 @@ struct ImageNet {
     std::string backend_name() const;
     ggml_backend_t gpu_backend() const { return backend; }
 
+    // ---- fast mode ----------------------------------------------------------------------------------------------------------
+    // fused attention (ggml flash attention) in the CLIP text tower and the decoder: far less memory traffic than the
+    // softmax over a full score matrix (the image head keeps plain attention)
+    bool fast_attn = false;
+    // a second scheduler (own GPU stream) for the decoder side, so one picture can be decoded while the next is generated
+    void enable_decoder_stream(int n_threads);
+
     // host copies of the small tables
     std::vector<float> codebook, codebook_std, mask_emb;
 
 private:
     ggml_backend_t backend = nullptr, backend_cpu = nullptr;
     ggml_backend_sched_t sched = nullptr;
-    ggml_context * ctx_data = nullptr;
-    ggml_backend_buffer_t buf = nullptr;
+    ggml_backend_t backend_dec = nullptr, backend_dec_cpu = nullptr;
+    ggml_backend_sched_t sched_dec = nullptr;       // decoder side, when enable_decoder_stream was called
+    ggml_context * ctx_data = nullptr, * ctx_mapped = nullptr;
+    ggml_backend_buffer_t buf = nullptr, buf_mapped = nullptr;
     std::map<std::string, ggml_tensor *> tensors;
     std::vector<float> z_in_w, z_in_b, z_pos, tc, ada, ada_f, dense_queries, dec_mask_tokens, clip_pos;
+    std::vector<float> clip_emb, conv_out_w, conv_out_b, cond_task;      // read from the weights once, at load
     int text_width = 768, dec_width = 1024, dec_layers = 24, dec_heads = 16, clip_layers = 12, clip_heads = 12;
 
     struct Graph;
-    std::vector<float> run(Graph & g, ggml_tensor * out);
+    std::vector<float> run(Graph & g, ggml_tensor * out, bool decoder_side = false);
 };
 
 }  // namespace tev

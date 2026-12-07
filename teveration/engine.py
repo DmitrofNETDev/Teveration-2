@@ -9,7 +9,7 @@
 The weights stay packed in memory (ternary backbone, 4-bit adapter, 2- and 4-bit image network), so the model needs about
 its file size in RAM or VRAM, on any GPU the engine has a backend for (CUDA, Vulkan, Metal) or on the CPU. Four files:
 Teveration-2.gguf (every feature), Teveration-2-t2i.gguf (text-to-image only) and their fast versions, which keep 16-bit
-copies of the weights on an NVIDIA GPU: more GPU memory, the same pictures, faster.
+copies of the weights on an NVIDIA GPU: about twice as fast, more GPU memory, the same quality.
 """
 import ctypes
 import json
@@ -21,7 +21,7 @@ import zipfile
 
 import numpy as np
 
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 HF_REPO = "DmitrofNET/Teveration-2"
 GH_RELEASE = f"https://github.com/DmitrofNETDev/Teveration-2/releases/download/v{VERSION}/"
 GGUF = {"backbone": "Teveration-1-backbone-PTQ1_0.gguf", "image": "Teveration-1-image-Q4_0.gguf", "mmproj": "Teveration-1-mmproj-Q8_0.gguf"}
@@ -57,6 +57,8 @@ def locate_model(model=None, vision=True, quality="full"):
     model = model or os.environ.get("TEVERATION_MODEL")
     if model and os.path.isfile(model):
         return model, quality
+    if model and str(model).lower().endswith(".gguf") and not os.path.isdir(model):
+        raise FileNotFoundError(f"no model file {model}")
     if model and os.path.isdir(model):
         names = [n for k, n in list(GGUF.items()) + [("adapter", ADAPTERS.get(quality, ADAPTERS["balanced"]))] if vision or k != "mmproj"]
         if all(os.path.exists(os.path.join(model, n)) for n in names):
@@ -350,7 +352,7 @@ class Teveration:
         """model: a Teveration-2*.gguf file or a folder with one (default: download to the cache); device: auto, cuda,
         vulkan or cpu; vision: load the vision tower too (needed for image_to_image and dense_predict, about 0.2 GB);
         variant: full (1.83 GB, every feature), t2i (1.61 GB, text-to-image only), fast or t2i-fast (the same files with
-        16-bit weight copies kept on an NVIDIA GPU: faster, the same pictures, more GPU memory); a file given as model
+        16-bit weight copies kept on an NVIDIA GPU: about twice as fast, more GPU memory); a file given as model
         decides it itself. fast: True / False overrides the file's choice. quality: the old name of variant."""
         variant = quality if quality in SINGLE else variant
         assert variant in SINGLE or quality in ADAPTERS, f"variant must be one of {VARIANTS}"
@@ -373,6 +375,8 @@ class Teveration:
         L.tev_dense_predict.argtypes = [ctypes.c_void_p, u8p, ctypes.c_int, ctypes.c_int, u8p, f32p, f32p]
         L.tev_decode.argtypes = [ctypes.c_void_p, i32p, c, u8p]
         L.tev_decode_source.argtypes = [ctypes.c_void_p, i32p, u8p, c, c, u8p]
+        if hasattr(L, "tev_text_to_image_batch"):                          # engine 2.0.1 and later
+            L.tev_text_to_image_batch.argtypes = [ctypes.c_void_p, ctypes.POINTER(c), ctypes.c_int, ctypes.c_uint64, u8p, i32p]
         gpu = 0 if device == "cpu" else 1
         if os.path.isfile(self.path) and hasattr(L, "tev_load_file"):      # read in place: nothing is unpacked
             L.tev_load_file.restype = ctypes.c_void_p
@@ -434,6 +438,11 @@ class Teveration:
         images = np.zeros((n, 512, 512, 3), np.uint8)
         codes = np.zeros((n, 128), np.int32)
         logits = np.zeros((n, 128, 8192), np.float32) if return_logits else None
+        if n > 1 and decode and state is None and u is None and not return_logits and hasattr(self.lib, "tev_text_to_image_batch"):
+            # one call for the whole batch: same pictures; a fast file overlaps decoding with generating the next picture
+            arr = (ctypes.c_char_p * n)(*[p.encode() for p in prompts])
+            self._check(self.lib.tev_text_to_image_batch(self.h, arr, n, int(seed), self._ptr(images, ctypes.c_uint8), self._ptr(codes, ctypes.c_int32)))
+            return (images, codes) if return_codes else images
         for i, prompt in enumerate(prompts):
             st = None if state is None else np.ascontiguousarray(state[i], np.float32)
             uu = None if u is None else np.ascontiguousarray(u[i], np.float32)

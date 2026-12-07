@@ -1,0 +1,50 @@
+diff --git a/include/llama.h b/include/llama.h
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1131,6 +1131,9 @@
+     // Returns whether the context is currently using causal attention
+     LLAMA_API bool llama_get_causal_attn(const struct llama_context * ctx);
+ 
++    // Teveration: with causal attention, tokens at positions >= pos also see each other (pos < 0: off). Process-wide.
++    LLAMA_API void llama_set_free_attn_from(llama_pos pos);
++
+     // Set whether the model is in warmup mode or not
+     // If true, all model tensors are activated during llama_decode() to load and cache their weights.
+     //
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1,4 +1,6 @@
+ #include "llama-kv-cache.h"
++
++#include <atomic>
+ 
+ #include "gguf.h"
+ #include "llama-impl.h"
+@@ -1822,8 +1824,17 @@
+     int64_t n_tps;
+ };
+ 
++// Teveration (patch 0010): with causal attention, the tokens at positions >= this value also see each other: a block of
++// decision tokens after a causal prefix, in one pass instead of two. -1: off.
++static std::atomic<int32_t> llama_free_attn_pos{-1};
++
++void llama_set_free_attn_from(llama_pos pos) {
++    llama_free_attn_pos.store(pos);
++}
++
+ template<typename T, bool causal, bool swa, bool is_2d, bool alibi>
+ static void set_input_kq_mask_impl(const args_set_input_kq_mask & args, T * data) {
++    const llama_pos free_from = llama_free_attn_pos.load();
+   //const auto & hparams = args.hparams;
+     const auto & ubatch  = args.ubatch;
+ 
+@@ -1932,7 +1943,7 @@
+                     }
+                 }
+ 
+-                if (causal) {
++                if (causal && !(free_from >= 0 && p0 >= free_from && p1 >= free_from)) {
+                     // mask future tokens
+                     if (p0 > p1) {
+                         goto skip;

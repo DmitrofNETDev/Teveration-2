@@ -25,7 +25,11 @@ Engine experiments (RTX 4070):
 | MMQ with one CUDA block per output tile (no split-K fixup) | repeatable (0 of 20), but slower than cuBLAS (backbone 134 ms) | no |
 | Several prompts in one backbone pass | no gain: 8 pictures in 2.5 s against 2.6 s one by one (the backbone is compute bound) | no |
 | CPU stages (input projection, sampling, final convolution) on 8 threads | same bits, about 25 ms less per picture | yes |
-| Resident 16-bit copies of the quantized weights on the GPU (patch 0006) | same bits; see the fast files | yes, in the fast files |
+| Resident 16-bit copies of the quantized weights on the GPU (patch 0006) | about 15% faster, same bits, 8 GB more GPU memory | yes, in the fast files |
+| The adapter added into those copies (patch 0008) | one product per layer matrix instead of three; other rounding, KL 0.361 against 0.362 | yes, in the fast files |
+| Packed originals in mapped host memory, read once to make the copies (patch 0009) | about 1.5 GB less GPU memory, same bits as with them on the GPU | yes, in the fast files |
+| Prompt and decision tokens in one backbone pass (patch 0010) | about 15 ms less per picture; logits within 0.030 of the two-pass reference, like two passes | yes, in the fast files |
+| Fused attention in the decoder and the CLIP text tower; decoder on its own GPU stream | 84 ms per picture for separate prompts (11.9 per second), 13 per second in batches | yes, in the fast files |
 
 Prior work that pointed the layer experiment: arXiv 2611.01909 (redundancy of Qwen3.5's DeltaNet layers, except the first)
 and Gromov et al., arXiv 2403.17887 (The Unreasonable Ineffectiveness of the Deeper Layers).

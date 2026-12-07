@@ -1,0 +1,56 @@
+diff --git a/src/llama-memory-hybrid.cpp b/src/llama-memory-hybrid.cpp
+--- a/src/llama-memory-hybrid.cpp
++++ b/src/llama-memory-hybrid.cpp
+@@ -3,6 +3,15 @@
+ #include "llama-impl.h"
+ #include "llama-model.h"
+ #include "llama-context.h"
++
++#include <cstdlib>
++
++// LLAMA_EMBD_SPLIT_EQUAL=1: batches whose tokens are all outputs (embeddings) are split like any other batch, so several
++// sequences of equal length share one ubatch (one pass over the weights) instead of one ubatch per sequence
++static bool llama_embd_split_equal() {
++    const char * e = getenv("LLAMA_EMBD_SPLIT_EQUAL");
++    return e && atoi(e) != 0;
++}
+ 
+ //
+ // llama_memory_hybrid
+@@ -74,7 +83,7 @@
+         while (true) {
+             llama_ubatch ubatch;
+ 
+-            if (embd_all) {
++            if (embd_all && !llama_embd_split_equal()) {
+                 // if all tokens are output, split by sequence
+                 ubatch = balloc.split_seq(n_ubatch);
+             } else {
+diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
+--- a/src/llama-memory-recurrent.cpp
++++ b/src/llama-memory-recurrent.cpp
+@@ -13,6 +13,15 @@
+ #include <limits>
+ #include <map>
+ #include <stdexcept>
++
++#include <cstdlib>
++
++// LLAMA_EMBD_SPLIT_EQUAL=1: batches whose tokens are all outputs (embeddings) are split like any other batch, so several
++// sequences of equal length share one ubatch (one pass over the weights) instead of one ubatch per sequence
++static bool llama_embd_split_equal() {
++    const char * e = getenv("LLAMA_EMBD_SPLIT_EQUAL");
++    return e && atoi(e) != 0;
++}
+ 
+ //
+ // llama_memory_recurrent
+@@ -531,7 +540,7 @@
+         while (true) {
+             llama_ubatch ubatch;
+ 
+-            if (embd_all) {
++            if (embd_all && !llama_embd_split_equal()) {
+                 // if all tokens are output, split by sequence
+                 ubatch = balloc.split_seq(n_ubatch);
+             } else {

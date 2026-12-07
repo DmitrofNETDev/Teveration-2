@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.1 (2026-12-07)
+
+- Engine packages rebuilt; the model files are unchanged. `tev_text_to_image_batch` in the C API.
+
 ## 2.0.0 (2026-12-06)
 
 Teveration 2, the successor of Teveration 1. Same Jeveration model, same features, same interfaces.
@@ -12,7 +16,7 @@ Model
   image conditioning of the decoder. Its text-to-image output is bit-identical to the full file's. Image-to-image and
   dense prediction stop with a clear error.
 - New fast files, `Teveration-2-fast.gguf` (1.83 GB) and `Teveration-2-t2i-fast.gguf` (1.61 GB):
-  the same weights with the engine's fast mode on, which keeps 16-bit copies of the quantized weights on the GPU: 14% more pictures per second for 8.0 GB more GPU memory, and the same pictures, bit for bit.
+  the same weights with the engine's fast mode on (NVIDIA GPUs): 11.9 pictures per second for separate prompts, in 10.8 GB of GPU memory, so a 12 GB card holds them.
 - Backbone quantized here to ternary `PTQ1_0` (1.75 bits per weight) in a Hadamard-512 rotated basis, token table
   included, instead of PrismML's Ternary Bonsai 2 4B. Vocabulary culled to the tokens the tokenizer can still produce for
   the supported languages; template token ids remapped.
@@ -30,14 +34,16 @@ Model
 | Teveration 1 balanced (2.79 GB) | 3.4 s | 3.7 GB | 0.208 s | 0.343 s | 1.16 s |
 | `Teveration-2.gguf` | 3.3 s | 2.8 GB | 0.202 s | 0.323 s | 1.10 s |
 | `Teveration-2-t2i.gguf` | 2.3 s | 2.1 GB | 0.200 s | - | - |
-| `Teveration-2-fast.gguf` | 2.6 s | 10.8 GB | 0.176 s | 0.303 s | 0.99 s |
-| `Teveration-2-t2i-fast.gguf` | 2.4 s | 10.3 GB | 0.184 s | - | - |
+| `Teveration-2-fast.gguf` | 3.5 s | 10.8 GB | 0.084 s | 0.181 s | 0.86 s |
+| `Teveration-2-t2i-fast.gguf` | 3.1 s | 9.5 GB | 0.085 s | - | - |
 
 Engine
 
 - Quantized products on CUDA take the dequantize + cuBLAS route for these weights; the tensor-core kernels (MMQ) gave
   run-to-run differences. 40 identical runs: 0 differing results, 0 NaN.
-- Fast mode: resident 16-bit copies of the quantized weights on the GPU (`cpp/patches/0006`), same bits. On with the
+- Fast mode: resident 16-bit copies of the quantized weights on the GPU with the adapter added in, the packed originals in
+  host memory the GPU reads directly, the prompt and the decision tokens in one pass, fused attention in the decoder and
+  the CLIP text tower (`cpp/patches/0006` to `0010`). Repeatable; other rounding than the small files. On with the
   GGUF entry `teveration.fast` (the `-fast` files), `--fast`, `TEVERATION_FAST=1` or `Teveration(fast=True)`.
 - Input projection, sampling and the final convolution on up to 8 threads: same bits, about 25 ms less per picture.
 - F16 storage of position tables.

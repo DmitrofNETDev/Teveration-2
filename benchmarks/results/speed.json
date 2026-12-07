@@ -36,14 +36,17 @@
   },
   {
    "label": "new engine, full fast file",
-   "load_s": 2.61,
-   "vram_load_mb": 1908,
-   "t2i_s": 0.1765,
-   "t2i_per_s": 5.67,
-   "i2i_s": 0.3035,
-   "dense_s": 0.9865,
+   "load_s": 3.51,
+   "vram_load_mb": 9523,
+   "t2i_s": 0.0844,
+   "t2i_per_s": 11.85,
+   "t2i_p90_s": 0.0886,
+   "t2i_max_s": 0.0925,
+   "batch16_per_s": 12.94,
+   "i2i_s": 0.1811,
+   "dense_s": 0.8678,
    "dense_nan_runs": 0,
-   "vram_peak_mb": 11029
+   "vram_peak_mb": 11105
   },
   {
    "label": "new engine, t2i",
@@ -55,22 +58,14 @@
   },
   {
    "label": "new engine, t2i fast file",
-   "load_s": 2.35,
-   "vram_load_mb": 1702,
-   "t2i_s": 0.1838,
-   "t2i_per_s": 5.44,
-   "vram_peak_mb": 10561
-  },
-  {
-   "label": "new engine, full + TEVERATION_FAST=1",
-   "load_s": 2.21,
-   "vram_load_mb": 1908,
-   "t2i_s": 0.1804,
-   "t2i_per_s": 5.54,
-   "i2i_s": 0.3036,
-   "dense_s": 0.9735,
-   "dense_nan_runs": 0,
-   "vram_peak_mb": 11033
+   "load_s": 3.14,
+   "vram_load_mb": 9333,
+   "t2i_s": 0.0853,
+   "t2i_per_s": 11.72,
+   "t2i_p90_s": 0.0899,
+   "t2i_max_s": 0.0971,
+   "batch16_per_s": 12.88,
+   "vram_peak_mb": 9773
   }
  ],
  "bit_identical_to_reference": {
@@ -95,25 +90,14 @@
    "normal": true,
    "seg": true
   },
-  "fastfile.npz": {
-   "t2i": true,
-   "i2i": true,
-   "depth": true,
-   "normal": true,
-   "seg": true
-  },
   "t2i.npz": {
    "t2i": true
-  },
-  "t2ifast.npz": {
-   "t2i": true
-  },
-  "fastenv.npz": {
-   "t2i": true,
-   "i2i": true,
-   "depth": true,
-   "normal": true,
-   "seg": true
   }
+ },
+ "fast_files_repeatable": {
+  "t2i": true,
+  "i2i": true,
+  "dense": true,
+  "note": "fast files: other rounding than the small files, same bits on every run"
  }
 }

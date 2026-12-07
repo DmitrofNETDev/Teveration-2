@@ -38,7 +38,7 @@ def main():
     ap.add_argument("--model", default=None)
     ap.add_argument("--device", default="auto", choices=("auto", "cuda", "vulkan", "cpu"))
     ap.add_argument("--variant", "--quality", dest="quality", default="full", choices=tuple(engine.SINGLE))
-    ap.add_argument("--fast", action="store_true", help="16-bit weight copies on the GPU: faster, same pictures, more GPU memory")
+    ap.add_argument("--fast", action="store_true", help="16-bit weight copies on the GPU: about twice as fast, more GPU memory")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("download")
     sub.add_parser("info")

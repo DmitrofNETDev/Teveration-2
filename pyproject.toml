@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "teveration"
-version = "2.0.0"
+version = "2.0.1"
 description = "Teveration 2: the Jeveration image model as one 1.83 GB GGUF with a ternary backbone (text-to-image, image-to-image, dense prediction)"
 readme = "README.md"
 requires-python = ">=3.9"

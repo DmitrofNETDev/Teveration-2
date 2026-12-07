@@ -1,0 +1,123 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -776,6 +776,7 @@
+     int device;
+     void * dev_ptr = nullptr;
+     std::string name;
++    void * host_ptr = nullptr;      // mapped buffer (patch 0009): pinned host memory the GPU reads directly
+ 
+     ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
+         device(device), dev_ptr(dev_ptr),
+@@ -783,7 +784,11 @@
+     }
+ 
+     ~ggml_backend_cuda_buffer_context() {
+-        CUDA_CHECK(cudaFree(dev_ptr));
++        if (host_ptr) {
++            CUDA_CHECK(cudaFreeHost(host_ptr));
++        } else {
++            CUDA_CHECK(cudaFree(dev_ptr));
++        }
+     }
+ };
+ 
+@@ -1078,6 +1083,72 @@
+ 
+     return &ggml_backend_cuda_buffer_types[device];
+ }
++
++// Mapped weights (patch 0009): a CUDA buffer type whose memory is pinned host memory mapped into the GPU's address space.
++// To the scheduler it is the device's own buffer type, so every product still runs on the GPU. Meant for quantized weights
++// that are read once, to make their 16-bit copies (GGML_CUDA_WEIGHT_CACHE_MB): the GPU then keeps only the copies, and a
++// weight without a copy is read over the bus on every product (slow, still correct).
++static ggml_backend_buffer_t ggml_backend_cuda_mapped_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
++    ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *)buft->context;
++
++    ggml_cuda_set_device(buft_ctx->device);
++
++    void * host_ptr = nullptr;
++    void * dev_ptr = nullptr;
++    cudaError_t err = cudaHostAlloc(&host_ptr, std::max<size_t>(size, 1), cudaHostAllocMapped | cudaHostAllocPortable);
++    if (err == cudaSuccess) {
++        err = cudaHostGetDevicePointer(&dev_ptr, host_ptr, 0);
++        if (err != cudaSuccess) {
++            (void) cudaFreeHost(host_ptr);
++        }
++    }
++    if (err != cudaSuccess) {
++        (void)cudaGetLastError();
++        GGML_LOG_ERROR("%s: allocating %.2f MiB of mapped host memory for device %d failed: %s\n", __func__, size / 1024.0 / 1024.0, buft_ctx->device, cudaGetErrorString(err));
++        return nullptr;
++    }
++
++    ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(buft_ctx->device, dev_ptr);
++    ctx->host_ptr = host_ptr;
++
++    return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
++}
++
++static const ggml_backend_buffer_type_i ggml_backend_cuda_mapped_buffer_type_interface = {
++    /* .get_name            = */ ggml_backend_cuda_buffer_type_get_name,
++    /* .alloc_buffer        = */ ggml_backend_cuda_mapped_buffer_type_alloc_buffer,
++    /* .alloc_buffer_n      = */ NULL,
++    /* .get_alignment       = */ ggml_backend_cuda_buffer_type_get_alignment,
++    /* .get_max_size        = */ NULL,
++    /* .get_alloc_size      = */ ggml_backend_cuda_buffer_type_get_alloc_size,
++    /* .get_alloc_size_n    = */ NULL,
++    /* .is_host             = */ NULL,
++};
++
++static ggml_backend_buffer_type_t ggml_backend_cuda_mapped_buffer_type(int device) {
++    static std::mutex mutex;
++    std::lock_guard<std::mutex> lock(mutex);
++
++    if (device < 0 || device >= ggml_backend_cuda_get_device_count()) {
++        return nullptr;
++    }
++
++    static ggml_backend_buffer_type types[GGML_CUDA_MAX_DEVICES];
++    static bool initialized = false;
++    if (!initialized) {
++        for (int i = 0; i < ggml_backend_cuda_get_device_count(); i++) {
++            types[i] = {
++                /* .iface    = */ ggml_backend_cuda_mapped_buffer_type_interface,
++                /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), i),
++                /* .context  = */ new ggml_backend_cuda_buffer_type_context{i, GGML_CUDA_NAME + std::to_string(i) + "_Mapped"},
++            };
++        }
++        initialized = true;
++    }
++
++    return &types[device];
++}
++
+ 
+ // Communication context for multi-GPU AllReduce during tensor parallelism.
+ //
+@@ -8655,6 +8726,9 @@
+     if (strcmp(name, "ggml_backend_cuda_weight_cache_fold") == 0) {
+         return (void *)ggml_backend_cuda_weight_cache_fold;
+     }
++    if (strcmp(name, "ggml_backend_cuda_mapped_buffer_type") == 0) {
++        return (void *)ggml_backend_cuda_mapped_buffer_type;
++    }
+     if (strcmp(name, "ggml_backend_comm_init") == 0) {
+         return (void *)ggml_backend_cuda_comm_init;
+     }
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -2319,6 +2319,12 @@
+                 if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                     buft = ggml_backend_dev_buffer_type(dev);
+                 }
++                // weights in mapped host memory (CUDA, patch 0009): the transforms are read on every product, keep them in GPU memory
++                const char * bn = ggml_backend_buft_name(buft);
++                const size_t bl = strlen(bn);
++                if (bl > 7 && strcmp(bn + bl - 7, "_Mapped") == 0) {
++                    buft = ggml_backend_dev_buffer_type(dev);
++                }
+             }
+             if (target == &hdmd.rot) {
+                 preferred_buft = buft;

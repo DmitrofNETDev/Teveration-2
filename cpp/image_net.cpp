@@ -3,7 +3,9 @@
 
 #include "ggml-cpu.h"
 
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 
@@ -40,7 +42,7 @@ static float kv_f32(const gguf_context * g, const char * key) {
     return gguf_get_val_f32(g, id);
 }
 
-void ImageNet::load(const std::string & path, bool use_gpu, int n_threads) {
+void ImageNet::load(const std::string & path, bool use_gpu, int n_threads, ggml_backend_buffer_type_t mapped) {
     backend_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     if (!backend_cpu) fail("no CPU backend");
     ggml_backend_cpu_set_n_threads(backend_cpu, n_threads);
@@ -90,6 +92,7 @@ void ImageNet::load(const std::string & path, bool use_gpu, int n_threads) {
     const int64_t n = gguf_get_n_tensors(g);
     ggml_init_params ip = {(size_t) (n + 1) * ggml_tensor_overhead(), nullptr, true};
     ctx_data = ggml_init(ip);
+    if (mapped) ctx_mapped = ggml_init(ip);
     // Storage-only F16: norms, biases (1-D) and the position tables may be stored in F16; they are widened to F32 on load
     // (the graphs add them with the CUDA add, which wants F32 operands), so the file is smaller and the math is unchanged.
     std::vector<bool> widen((size_t) n, false);
@@ -98,13 +101,22 @@ void ImageNet::load(const std::string & path, bool use_gpu, int n_threads) {
         ggml_tensor * m = ggml_get_tensor(meta, name);
         const std::string s = name;
         widen[i] = m->type == GGML_TYPE_F16 && (ggml_n_dims(m) == 1 || s == "head.pos" || s.find("positional_embedding") != std::string::npos);
-        ggml_tensor * t = widen[i] ? ggml_new_tensor(ctx_data, GGML_TYPE_F32, GGML_MAX_DIMS, m->ne) : ggml_dup_tensor(ctx_data, m);
+        // mapped: the quantized matrices that only enter matrix products (not the convolutions)
+        const bool to_host = mapped && ggml_is_quantized(m->type) && ggml_n_dims(m) == 2 && s.find("conv") == std::string::npos &&
+                             s.find("cond_in") == std::string::npos;
+        ggml_tensor * t = widen[i] ? ggml_new_tensor(ctx_data, GGML_TYPE_F32, GGML_MAX_DIMS, m->ne)
+                                   : ggml_dup_tensor(to_host ? ctx_mapped : ctx_data, m);
         ggml_set_name(t, name);
         tensors[name] = t;
     }
     buf = ggml_backend_alloc_ctx_tensors(ctx_data, backend);
     if (!buf) fail("cannot allocate the image weights");
     ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    if (ctx_mapped && ggml_get_first_tensor(ctx_mapped)) {
+        buf_mapped = ggml_backend_alloc_ctx_tensors_from_buft(ctx_mapped, mapped);
+        if (!buf_mapped) fail("cannot allocate the image weights in mapped host memory");
+        ggml_backend_buffer_set_usage(buf_mapped, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    }
     std::ifstream fin(path, std::ios::binary);
     std::vector<char> tmp;
     const size_t base = gguf_get_data_offset(g);
@@ -148,6 +160,11 @@ void ImageNet::load(const std::string & path, bool use_gpu, int n_threads) {
     dec_heads = dec_width / 64;
     clip_heads = text_width / 64;
 
+    clip_emb = host("clip.token_embedding.weight");
+    conv_out_w = host("decoder.conv_out.weight");
+    conv_out_b = host("decoder.conv_out.bias");
+    if (has("decoder.cond_task.weight")) cond_task = host("decoder.cond_task.weight");   // absent in a text-to-image-only file
+
     // the decoder's constant tokens: [class] + 1024 mask tokens, with their positions
     const std::vector<float> cls = host("decoder.class_embedding"), pos = host("decoder.positional_embedding"), mk = host("decoder.mask_token");
     const size_t np = pos.size() / dec_width;
@@ -157,10 +174,30 @@ void ImageNet::load(const std::string & path, bool use_gpu, int n_threads) {
             dec_mask_tokens[i * dec_width + d] = (i == 0 ? cls[d] : mk[d]) + pos[i * dec_width + d];
 }
 
+void ImageNet::enable_decoder_stream(int n_threads) {
+    if (sched_dec) return;
+    backend_dec_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    if (!backend_dec_cpu) fail("no CPU backend");
+    ggml_backend_cpu_set_n_threads(backend_dec_cpu, n_threads);
+    std::vector<ggml_backend_t> backends;
+    if (backend != backend_cpu) {
+        backend_dec = ggml_backend_dev_init(ggml_backend_get_device(backend), nullptr);
+        if (!backend_dec) fail("cannot open a second stream on " + backend_name());
+        backends.push_back(backend_dec);
+    }
+    backends.push_back(backend_dec_cpu);
+    sched_dec = ggml_backend_sched_new(backends.data(), nullptr, (int) backends.size(), 16384, false, true);
+}
+
 ImageNet::~ImageNet() {
+    if (sched_dec) ggml_backend_sched_free(sched_dec);
+    if (backend_dec) ggml_backend_free(backend_dec);
+    if (backend_dec_cpu) ggml_backend_free(backend_dec_cpu);
     if (sched) ggml_backend_sched_free(sched);
     if (buf) ggml_backend_buffer_free(buf);
     if (ctx_data) ggml_free(ctx_data);
+    if (buf_mapped) ggml_backend_buffer_free(buf_mapped);
+    if (ctx_mapped) ggml_free(ctx_mapped);
     if (backend && backend != backend_cpu) ggml_backend_free(backend);
     if (backend_cpu) ggml_backend_free(backend_cpu);
 }
@@ -218,15 +255,25 @@ struct ImageNet::Graph {
     }
 };
 
-std::vector<float> ImageNet::run(Graph & g, ggml_tensor * out) {
+static double net_now() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+static bool net_timing() { static const bool on = getenv("TEVERATION_TIMING") && atoi(getenv("TEVERATION_TIMING")) >= 2; return on; }
+
+std::vector<float> ImageNet::run(Graph & g, ggml_tensor * out, bool decoder_side) {
+    const double t0 = net_now();
+    ggml_backend_sched_t s = decoder_side && sched_dec ? sched_dec : sched;
     ggml_set_output(out);
     ggml_build_forward_expand(g.gf, out);
-    ggml_backend_sched_reset(sched);
-    if (!ggml_backend_sched_alloc_graph(sched, g.gf)) fail("cannot allocate a compute graph");
+    ggml_backend_sched_reset(s);
+    if (!ggml_backend_sched_alloc_graph(s, g.gf)) fail("cannot allocate a compute graph");
+    const double t1 = net_now();
     for (auto & in : g.inputs) ggml_backend_tensor_set(in.first, in.second.data(), 0, ggml_nbytes(in.first));
-    if (ggml_backend_sched_graph_compute(sched, g.gf) != GGML_STATUS_SUCCESS) fail("graph compute failed");
+    const double t2 = net_now();
+    if (ggml_backend_sched_graph_compute(s, g.gf) != GGML_STATUS_SUCCESS) fail("graph compute failed");
+    const double t3 = net_now();
     std::vector<float> res((size_t) ggml_nelements(out));
     ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
+    if (net_timing()) fprintf(stderr, "  graph %d nodes, %d splits: alloc %.1f ms, inputs %.1f ms, compute %.1f ms, output %.1f ms\n",
+                              ggml_graph_n_nodes(g.gf), ggml_backend_sched_get_n_splits(s), t1 - t0, t2 - t1, t3 - t2, net_now() - t3);
     return res;
 }
 
@@ -262,6 +309,21 @@ static ggml_tensor * attention(ggml_context * c, ggml_tensor * qkv, int d, int h
     kq = ggml_soft_max_ext(c, kq, mask, 1.0f / std::sqrt((float) hd), 0.0f);
     ggml_tensor * kqv = ggml_mul_mat(c, v, kq);                                  // [hd, n_q, heads]
     return ggml_cont_2d(c, ggml_permute(c, kqv, 0, 2, 1, 3), d, n);
+}
+
+// the same attention as one fused flash-attention op (fast mode): mask, if any, [n_k, n_q] in F16
+static ggml_tensor * attention_fused(ggml_context * c, ggml_tensor * qkv, int d, int heads, ggml_tensor * mask) {
+    const int64_t n = qkv->ne[1];
+    const int hd = d / heads;
+    auto part = [&](int k) {                                                     // [hd, heads, n] view of q, k or v
+        return ggml_view_3d(c, qkv, hd, heads, n, (size_t) hd * sizeof(float), qkv->nb[1], (size_t) k * d * sizeof(float));
+    };
+    ggml_tensor * q = ggml_cont(c, ggml_permute(c, part(0), 0, 2, 1, 3));                     // [hd, n, heads]
+    ggml_tensor * k = ggml_cast(c, ggml_permute(c, part(1), 0, 2, 1, 3), GGML_TYPE_F16);
+    ggml_tensor * v = ggml_cast(c, ggml_permute(c, part(2), 0, 2, 1, 3), GGML_TYPE_F16);
+    ggml_tensor * o = ggml_flash_attn_ext(c, q, k, v, mask, 1.0f / std::sqrt((float) hd), 0.0f, 0.0f);
+    ggml_prec_set_acc(o, GGML_PREC_F32);
+    return ggml_reshape_2d(c, o, d, n);                                          // o: [hd, heads, n]
 }
 
 // ---- generator side ---------------------------------------------------------------------------------------------------------
@@ -368,8 +430,7 @@ std::vector<float> ImageNet::dense_readout(const std::string & task, const std::
 // ---- decoder side -----------------------------------------------------------------------------------------------------------
 std::vector<float> ImageNet::text_guidance(const std::vector<int32_t> & ids) {
     const int n = (int) ids.size(), W = text_width;
-    static std::vector<float> emb;                                       // the token table on the host, read once
-    if (emb.empty()) emb = host("clip.token_embedding.weight");
+    const std::vector<float> & emb = clip_emb;
     std::vector<float> x((size_t) n * W), mask((size_t) n * n, 0.0f);
     for (int i = 0; i < n; i++)
         for (int d = 0; d < W; d++) x[(size_t) i * W + d] = emb[(size_t) ids[i] * W + d] + clip_pos[(size_t) i * W + d];
@@ -379,23 +440,26 @@ std::vector<float> ImageNet::text_guidance(const std::vector<int32_t> & ids) {
     ggml_context * c = g.ctx;
     ggml_tensor * cur = g.input(x, W, n);
     ggml_tensor * m = g.input(mask, n, n);
+    if (fast_attn) m = ggml_cast(c, m, GGML_TYPE_F16);
     for (int l = 0; l < clip_layers; l++) {
         const std::string p = "clip.transformer.resblocks." + std::to_string(l) + ".";
         ggml_tensor * y = layer_norm(c, cur, get(p + "ln_1.weight"), get(p + "ln_1.bias"), 1e-5f);
-        y = attention(c, lin(c, y, get(p + "attn.in_proj_weight"), get(p + "attn.in_proj_bias")), W, clip_heads, m);
+        ggml_tensor * qkv = lin(c, y, get(p + "attn.in_proj_weight"), get(p + "attn.in_proj_bias"));
+        y = fast_attn ? attention_fused(c, qkv, W, clip_heads, m) : attention(c, qkv, W, clip_heads, m);
         cur = ggml_add(c, cur, lin(c, y, get(p + "attn.out_proj.weight"), get(p + "attn.out_proj.bias")));
         y = layer_norm(c, cur, get(p + "ln_2.weight"), get(p + "ln_2.bias"), 1e-5f);
         y = lin(c, y, get(p + "mlp.c_fc.weight"), get(p + "mlp.c_fc.bias"));
         cur = ggml_add(c, cur, lin(c, ggml_gelu_quick(c, y), get(p + "mlp.c_proj.weight"), get(p + "mlp.c_proj.bias")));
     }
-    return run(g, layer_norm(c, cur, get("clip.ln_final.weight"), get("clip.ln_final.bias"), 1e-5f));
+    return run(g, layer_norm(c, cur, get("clip.ln_final.weight"), get("clip.ln_final.bias"), 1e-5f), true);
 }
 
 std::vector<float> ImageNet::decode(const std::vector<int32_t> & codes, const std::vector<float> & tg,
-                                    const std::vector<float> * source, int task) {
+                                    const std::vector<float> * source, int task, bool rgb_out) {
     const int W = dec_width, n_lat = n_codes, n_txt = (int) (tg.size() / text_width);
     const int n_patch = (int) (dec_mask_tokens.size() / W) - 1, grid = (int) std::lround(std::sqrt((double) n_patch));
     const int size = grid * 16;
+    const double d0 = net_now();
     std::vector<float> z((size_t) n_lat * code_dim);
     for (int i = 0; i < n_lat; i++) memcpy(&z[(size_t) i * code_dim], &codebook[(size_t) codes[i] * code_dim], code_dim * sizeof(float));
     std::vector<float> tokens;
@@ -425,7 +489,7 @@ std::vector<float> ImageNet::decode(const std::vector<int32_t> & codes, const st
             t = ggml_gelu_erf(c, conv(t, 4, 2, 1));
             t = conv(t, 6, 2, 0);                                         // [grid, grid, W, 1]
             ce = ggml_cont(c, ggml_transpose(c, ggml_reshape_2d(c, t, n_patch, W)));          // [W, n_patch], raster order
-            std::vector<float> te = host("decoder.cond_task.weight");
+            const std::vector<float> & te = cond_task;
             ce = ggml_add(c, ce, g.input(std::vector<float>(te.begin() + (size_t) task * W, te.begin() + (size_t) (task + 1) * W), W));
         }
         int gate = 0;
@@ -433,7 +497,8 @@ std::vector<float> ImageNet::decode(const std::vector<int32_t> & codes, const st
             const std::string p = "transformer." + std::to_string(l) + ".";
             ggml_tensor * x_in = x;
             ggml_tensor * y = layer_norm(c, x, D(p + "ln_1.weight"), D(p + "ln_1.bias"), 1e-5f);
-            y = attention(c, lin(c, y, D(p + "attn.in_proj_weight"), D(p + "attn.in_proj_bias")), W, dec_heads, nullptr);
+            ggml_tensor * qkv = lin(c, y, D(p + "attn.in_proj_weight"), D(p + "attn.in_proj_bias"));
+            y = fast_attn ? attention_fused(c, qkv, W, dec_heads, nullptr) : attention(c, qkv, W, dec_heads, nullptr);
             x = ggml_add(c, x, lin(c, y, D(p + "attn.out_proj.weight"), D(p + "attn.out_proj.bias")));
             y = layer_norm(c, x, D(p + "ln_2.weight"), D(p + "ln_2.bias"), 1e-5f);
             y = lin(c, y, D(p + "mlp.c_fc.weight"), D(p + "mlp.c_fc.bias"));
@@ -453,8 +518,26 @@ std::vector<float> ImageNet::decode(const std::vector<int32_t> & codes, const st
         }
         ggml_tensor * out = ggml_cont(c, ggml_view_2d(c, x, W, n_patch, x->nb[1], x->nb[1]));
         out = layer_norm(c, out, D("ln_post.weight"), D("ln_post.bias"), 1e-5f);
-        tokens = run(g, lin(c, out, D("ffn.0.weight"), D("ffn.0.bias")));              // [n_patch, 16 * 16 * 3]
+        ggml_tensor * tok = lin(c, out, D("ffn.0.weight"), D("ffn.0.bias"));             // [16 * 16 * 3, n_patch]
+        if (rgb_out) {
+            // patches to pixels: feature = (py * 16 + px) * 3 + channel, patch = gy * grid + gx
+            ggml_tensor * t = ggml_reshape_4d(c, tok, 48, 16, grid, grid);                // [(ch, px), py, gx, gy]
+            t = ggml_cont(c, ggml_permute(c, t, 0, 2, 1, 3));                               // [(ch, px), gx, py, gy]
+            t = ggml_reshape_3d(c, t, 3, size, size);                                       // [C, W, H]
+            t = ggml_cont(c, ggml_permute(c, t, 2, 0, 1, 3));                               // [W, H, C]
+            ggml_tensor * k = D("conv_out.weight");
+            if (k->type != GGML_TYPE_F32) k = ggml_cast(c, k, GGML_TYPE_F32);
+            t = ggml_conv_2d(c, k, ggml_reshape_4d(c, t, size, size, 3, 1), 1, 1, 1, 1, 1, 1);
+            t = ggml_add(c, t, ggml_reshape_4d(c, f32(c, D("conv_out.bias")), 1, 1, 3, 1));
+            t = ggml_round(c, ggml_scale(c, ggml_clamp(c, t, 0.0f, 1.0f), 255.0f));
+            t = ggml_cont(c, ggml_permute(c, t, 1, 2, 0, 3));                               // [C, W, H]: RGB rows
+            std::vector<float> rgb = run(g, t, true);
+            if (net_timing()) fprintf(stderr, "  decoder: graph %.1f ms\n", net_now() - d0);
+            return rgb;
+        }
+        tokens = run(g, tok, true);                                                         // [n_patch, 16 * 16 * 3]
     }
+    const double d1 = net_now();
     // patches to pixels: feature = (py * 16 + px) * 3 + channel
     std::vector<float> img((size_t) 3 * size * size);
     for (int gy = 0; gy < grid; gy++)
@@ -466,7 +549,7 @@ std::vector<float> ImageNet::decode(const std::vector<int32_t> & codes, const st
                         img[((size_t) ch * size + gy * 16 + py) * size + gx * 16 + px] = t[(py * 16 + px) * 3 + ch];
         }
     // the final 3 x 3 convolution over the three channels
-    const std::vector<float> cw = host("decoder.conv_out.weight"), cbias = host("decoder.conv_out.bias");
+    const std::vector<float> & cw = conv_out_w, & cbias = conv_out_b;
     std::vector<float> out((size_t) 3 * size * size);
     parallel_for(3 * size, [&](int oy) {
             const int o = oy / size, y = oy % size;
@@ -485,6 +568,7 @@ std::vector<float> ImageNet::decode(const std::vector<int32_t> & codes, const st
                 out[((size_t) o * size + y) * size + x] = acc;
             }
     });
+    if (net_timing()) fprintf(stderr, "  decoder: graph %.1f ms, pixels + conv %.1f ms\n", d1 - d0, net_now() - d1);
     return out;
 }
 
