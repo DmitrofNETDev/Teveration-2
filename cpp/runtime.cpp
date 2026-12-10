@@ -186,6 +186,16 @@ void Teveration::load(const Options & o) {
         setenv("GGML_CUDA_PTQ1_0_MMQ_MAX_BATCH", "0", 0);
 #endif
     }
+    // CPU with AMX (patch 0007): this model's matrix products have 37-128 rows, and the tile kernels pay off from 32
+    // rows (one 512 px picture on 4 threads: 14.2 s on the stock paths, 10.7 s from 256 rows, 4.2 s from 32). The
+    // variable is read once, when the first product runs; a value already set wins.
+    if (!getenv("GGML_AMX_EXT_MM_MIN")) {
+#ifdef _WIN32
+        _putenv_s("GGML_AMX_EXT_MM_MIN", "32");
+#else
+        setenv("GGML_AMX_EXT_MM_MIN", "32", 0);
+#endif
+    }
     llama_backend_init();
     // a one-file model: every loader reads its own part of the same file (gguf_set_part, cpp/patches)
     gguf_set_part(opt.one_file ? "image" : "");

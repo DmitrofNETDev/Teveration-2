@@ -1,0 +1,1664 @@
+diff --git a/ggml/src/ggml-cpu/CMakeLists.txt b/ggml/src/ggml-cpu/CMakeLists.txt
+index 1286070..87623af 100644
+--- a/ggml/src/ggml-cpu/CMakeLists.txt
++++ b/ggml/src/ggml-cpu/CMakeLists.txt
+@@ -41,6 +41,8 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
+         ggml-cpu/amx/amx.h
+         ggml-cpu/amx/mmq.cpp
+         ggml-cpu/amx/mmq.h
++        ggml-cpu/amx/amx-ext.cpp
++        ggml-cpu/amx/amx-ext.h
+         ggml-cpu/tiled/tiled.cpp
+         ggml-cpu/tiled/tiled.h
+         ggml-cpu/tiled/tiled-kernel.cpp
+diff --git a/ggml/src/ggml-cpu/amx/amx-conv.h b/ggml/src/ggml-cpu/amx/amx-conv.h
+new file mode 100644
+index 0000000..52c8b3d
+--- /dev/null
++++ b/ggml/src/ggml-cpu/amx/amx-conv.h
+@@ -0,0 +1,148 @@
++// AMX bf16 implicit-GEMM conv2d for ggml-cpu CONV_2D (kernel [KW, KH, IC, OC] f16/f32, input [W, H, C, N] f32,
++// output [OW, OH, OC, N] f32). No im2col buffer: Y[oc][px] = sum_k Wk[oc][k] * X[k][px], k = (ic, ky, kx).
++// Phase 1 (all threads): kernel -> bf16 rows [OCp x Kp] (A operand). Phase 2: a unit is R output rows x 32 pixels;
++// its B operand (k pairs x pixels, VNNI) is built from masked source-row loads, then 32 x 32 AMX blocks over the full K.
++#pragma once
++
++#if defined(__AMX_BF16__) && defined(__AMX_TILE__) && defined(__AVX512BF16__)
++
++#include <immintrin.h>
++
++#include <algorithm>
++#include <cstdint>
++#include <cstring>
++
++#include "amx-mm.h"
++
++namespace amxconv {
++
++struct args {
++    const char *  w;  bool w_f16;  int64_t KW, KH, IC, OC;           // kernel, contiguous
++    const char *  x;  size_t nbx1, nbx2, nbx3;  int64_t W, H, N;     // input f32, nb0 = 4
++    char *        y;  size_t nby1, nby2, nby3;  int64_t OW, OH;      // output f32, nb0 = 4
++    int sx, sy, px, py, dx, dy;
++};
++
++constexpr int    NPX      = 32;                 // pixels per row segment
++constexpr size_t B_BUDGET = 768 * 1024;         // bytes of B operand per unit
++
++inline int64_t kdim(const args & a) { return a.IC * a.KH * a.KW; }
++inline int64_t kpad(const args & a) { return (kdim(a) + 31) / 32 * 32; }
++inline int64_t ocpad(const args & a) { return (a.OC + 31) / 32 * 32; }
++inline int64_t rows_per_unit(const args & a) {
++    const int64_t r = (int64_t) (B_BUDGET / ((size_t) kpad(a) * NPX * 2));
++    return std::max<int64_t>(1, std::min<int64_t>({r, 8, a.OH}));
++}
++inline size_t thread_bytes(const args & a) {
++    return (size_t) rows_per_unit(a) * NPX * kpad(a) * 2 + 32 * 32 * 4 + (size_t) kpad(a) * 4 + 256;
++}
++inline size_t work_size(const args & a, int nth) {
++    return (size_t) ocpad(a) * kpad(a) * 2 + 64 + (size_t) nth * thread_bytes(a) + 256;
++}
++inline bool supported(const args & a) {
++    return kpad(a) <= 16384 && a.OW >= 1 && a.OH >= 1 && a.KW <= 16;
++}
++
++template <class Barrier>
++void run(const args & a, int ith, int nth, uint8_t * work, Barrier && barrier) {
++    const int64_t K = kdim(a), Kp = kpad(a), OCp = ocpad(a), ks = Kp / 32, KHW = a.KH * a.KW;
++    const int64_t R = rows_per_unit(a);
++    uint16_t * Wb = (uint16_t *) work;
++    uint8_t *  tw = (uint8_t *) (((uintptr_t) (work + (size_t) OCp * Kp * 2) + 63) & ~(uintptr_t) 63) + (size_t) ith * thread_bytes(a);
++    uint8_t *  B    = tw;                                                         // R x 2 groups x ks tiles of 1 KiB
++    float *    cbuf = (float *) (tw + (size_t) R * NPX * Kp * 2);               // 32 x 32
++    float *    fbuf = cbuf + 32 * 32;                                             // Kp f32
++
++    // phase 1: kernel rows -> bf16, zero padded to [OCp x Kp]
++    for (int64_t oc = OCp * ith / nth; oc < OCp * (ith + 1) / nth; oc++) {
++        uint16_t * d = Wb + oc * Kp;
++        if (oc < a.OC) {
++            if (a.w_f16) {
++                const uint16_t * h = (const uint16_t *) a.w + oc * K;
++                int64_t k = 0;
++                for (; k + 16 <= K; k += 16) _mm512_storeu_ps(fbuf + k, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (h + k))));
++                for (; k < K; k++) fbuf[k] = _cvtsh_ss(h[k]);
++            } else {
++                memcpy(fbuf, (const float *) a.w + oc * K, K * 4);
++            }
++            for (int64_t k = K; k < Kp; k++) fbuf[k] = 0.f;
++            amxmm::f32_to_bf16(fbuf, d, Kp);
++        } else {
++            memset(d, 0, Kp * 2);
++        }
++    }
++    barrier();
++
++    // phase 2
++    amxmm::load_config();
++    const __m512i lane = _mm512_set_epi32(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
++    const __m512i perm = _mm512_set_epi16(31, 15, 30, 14, 29, 13, 28, 12, 27, 11, 26, 10, 25, 9, 24, 8,
++                                          23, 7, 22, 6, 21, 5, 20, 4, 19, 3, 18, 2, 17, 1, 16, 0);
++    const int64_t nxs = (a.OW + NPX - 1) / NPX, nys = (a.OH + R - 1) / R;
++    const int64_t U = a.N * nys * nxs;
++    for (int64_t u = U * ith / nth; u < U * (ith + 1) / nth; u++) {
++        const int64_t n = u / (nys * nxs), oy0 = ((u / nxs) % nys) * R, ox0 = (u % nxs) * NPX;
++        const int64_t nr = std::min<int64_t>(R, a.OH - oy0), npx = std::min<int64_t>(NPX, a.OW - ox0);
++        const char * xn = a.x + n * a.nbx3;
++        // B: for row r, group g (16 px): ks tiles, tile row p = k pair (s * 16 + p), 16 px x 2 bf16; k runs ic, ky, kx
++        for (int g = 0; g < 2; g++) {
++            const int64_t gx = ox0 + 16 * g;
++            const int64_t valid = std::max<int64_t>(0, std::min<int64_t>(16, a.OW - gx));
++            const __mmask16 inrow = (__mmask16) (valid >= 16 ? 0xFFFF : ((1u << valid) - 1));
++            __mmask16 mk[16];
++            __m512i   ixv[16];
++            int64_t   off[16];
++            for (int kx = 0; kx < a.KW; kx++) {
++                ixv[kx] = _mm512_add_epi32(_mm512_mullo_epi32(_mm512_add_epi32(_mm512_set1_epi32((int) gx), lane), _mm512_set1_epi32(a.sx)),
++                                           _mm512_set1_epi32(kx * a.dx - a.px));
++                mk[kx]  = inrow & _mm512_cmpge_epi32_mask(ixv[kx], _mm512_setzero_si512()) & _mm512_cmplt_epi32_mask(ixv[kx], _mm512_set1_epi32((int) a.W));
++                off[kx] = gx + kx * a.dx - a.px;
++            }
++            for (int64_t r = 0; r < nr; r++) {
++                const int64_t oy = oy0 + r;
++                uint8_t * Bg = B + ((size_t) r * 2 + g) * ks * 1024;
++                int64_t q = 0;
++                __m512 prev = _mm512_setzero_ps();
++                bool odd = false;
++                auto emit = [&](__m512 v) {
++                    if (!odd) { prev = v; odd = true; return; }
++                    const __m512i b = _mm512_permutexvar_epi16(perm, (__m512i) _mm512_cvtne2ps_pbh(v, prev));
++                    _mm512_storeu_si512((void *) (Bg + (q >> 4) * 1024 + (q & 15) * 64), b);
++                    q++;  odd = false;
++                };
++                for (int64_t ic = 0; ic < a.IC; ic++) {
++                    const char * plane = xn + ic * a.nbx2;
++                    for (int64_t ky = 0; ky < a.KH; ky++) {
++                        const int64_t iy = oy * a.sy + ky * a.dy - a.py;
++                        if (valid == 0 || iy < 0 || iy >= a.H) {
++                            for (int64_t kx = 0; kx < a.KW; kx++) emit(_mm512_setzero_ps());
++                            continue;
++                        }
++                        const float * row = (const float *) (plane + iy * a.nbx1);
++                        if (a.sx == 1) {
++                            for (int64_t kx = 0; kx < a.KW; kx++) emit(_mm512_maskz_loadu_ps(mk[kx], row + off[kx]));
++                        } else {
++                            for (int64_t kx = 0; kx < a.KW; kx++) emit(_mm512_mask_i32gather_ps(_mm512_setzero_ps(), mk[kx], ixv[kx], row, 4));
++                        }
++                    }
++                }
++                while (q < Kp / 2) emit(_mm512_setzero_ps());
++            }
++        }
++        for (int64_t oc0 = 0; oc0 < OCp; oc0 += 32) {
++            const uint8_t * A = (const uint8_t *) (Wb + oc0 * Kp);
++            const int64_t ocn = std::min<int64_t>(32, a.OC - oc0);
++            for (int64_t r = 0; r < nr; r++) {
++                const uint8_t * B0 = B + ((size_t) r * 2) * ks * 1024;
++                amxmm::mk32(A, Kp * 2, B0, B0 + (size_t) ks * 1024, (int) ks, cbuf, 32);
++                char * yrow = a.y + n * a.nby3 + (oy0 + r) * a.nby1 + ox0 * 4;
++                for (int64_t i = 0; i < ocn; i++) memcpy(yrow + (oc0 + i) * a.nby2, cbuf + i * 32, npx * 4);
++            }
++        }
++    }
++    _tile_release();
++}
++
++}  // namespace amxconv
++
++#endif
+diff --git a/ggml/src/ggml-cpu/amx/amx-ext.cpp b/ggml/src/ggml-cpu/amx/amx-ext.cpp
+new file mode 100644
+index 0000000..57193cf
+--- /dev/null
++++ b/ggml/src/ggml-cpu/amx/amx-ext.cpp
+@@ -0,0 +1,281 @@
++// AMX bf16 kernels for ggml-cpu: MUL_MAT (any weight type with to_float, f32
++// activations) and FLASH_ATTN_EXT (no mask). Off with GGML_AMX_EXT=0.
++// GGML_AMX_EXT_MM=0 / GGML_AMX_EXT_FA=0 turn one off, GGML_AMX_EXT_WINDOW=0 ignores window hints;
++// GGML_AMX_EXT_MM=8 selects the int8 matmul (W8A8, per-token and per-channel scales, runtime smoothing with
++// strength GGML_AMX_EXT_MM8_ALPHA, default 0.5; GGML_AMX_EXT_MM8_ONLY limits it to weights whose name contains a text); GGML_AMX_EXT_MM_MIN sets
++// the smallest batch (rows of src1) that takes the matmul path (default 256). Convs (im2col x kernel)
++// take a transposed bf16 path (GGML_AMX_EXT_CONV=0 turns it off).
++#include "amx-ext.h"
++
++#include <cstdlib>
++#include <cstring>
++
++#if defined(__AMX_BF16__) && defined(__AMX_TILE__) && defined(__AVX512BF16__)
++#include "amx-fa.h"
++#include "amx-mm.h"
++#include "amx-conv.h"
++#if defined(__AMX_INT8__)
++#include "amx-mm8.h"
++#define AMX_EXT_INT8 1
++#endif
++#define AMX_EXT 1
++#endif
++
++static int env_int(const char * name, int def) {
++    const char * v = getenv(name);
++    return v && *v ? atoi(v) : def;
++}
++
++#ifdef AMX_EXT
++
++static bool amx_on() {
++    static const bool on = env_int("GGML_AMX_EXT", 1) != 0 && amxfa::init();
++    return on;
++}
++
++static bool mm_on() {
++    static const bool on = amx_on() && env_int("GGML_AMX_EXT_MM", 1) != 0;
++    return on;
++}
++
++static bool fa_on() {
++    static const bool on = amx_on() && env_int("GGML_AMX_EXT_FA", 1) != 0;
++    return on;
++}
++
++static bool mm_int8() {
++#ifdef AMX_EXT_INT8
++    static const bool on = env_int("GGML_AMX_EXT_MM", 1) == 8;
++    return on;
++#else
++    return false;
++#endif
++}
++
++static float mm8_alpha() {
++    static const float v = [] { const char * e = getenv("GGML_AMX_EXT_MM8_ALPHA"); return e && *e ? (float) atof(e) : 0.5f; }();
++    return v;
++}
++
++// GGML_AMX_EXT_MM8_ONLY=<text>: int8 only for weights whose name contains <text> (e.g. "diffusion_model"); the rest
++// take the bf16 path
++static bool mm8_name_ok(const ggml_tensor * w) {
++    static const char * only = getenv("GGML_AMX_EXT_MM8_ONLY");
++    return only == nullptr || *only == 0 || strstr(w->name, only) != nullptr;
++}
++
++static int64_t mm_min_rows() {
++    static const int64_t v = env_int("GGML_AMX_EXT_MM_MIN", 256);
++    return v;
++}
++
++// conv mode: src0 a large float matrix (im2col [K, pixels]) times a small float src1 (kernel [K, OC]);
++// computed as X = src0 rows, W = src1 rows, output stored transposed. Off with GGML_AMX_EXT_CONV=0.
++static bool mm_conv_mode(const ggml_tensor * dst) {
++    static const bool on = env_int("GGML_AMX_EXT_CONV", 1) != 0;
++    const ggml_tensor * s0 = dst->src[0];
++    const ggml_tensor * s1 = dst->src[1];
++    if (!on || !mm_on() || dst->type != GGML_TYPE_F32) return false;
++    if ((s0->type != GGML_TYPE_F16 && s0->type != GGML_TYPE_F32) || (s1->type != GGML_TYPE_F16 && s1->type != GGML_TYPE_F32)) return false;
++    if (s0->ne[2] != 1 || s0->ne[3] != 1 || s1->ne[2] != 1 || s1->ne[3] != 1 || dst->ne[2] != 1 || dst->ne[3] != 1) return false;
++    if (s0->nb[0] != ggml_type_size(s0->type) || s1->nb[0] != ggml_type_size(s1->type) || dst->nb[0] != sizeof(float)) return false;
++    if (s0->ne[0] != s1->ne[0] || dst->ne[0] != s0->ne[1] || dst->ne[1] != s1->ne[1]) return false;
++    if (s0->ne[1] < 4 * s1->ne[1] || s0->ne[1] < mm_min_rows()) return false;
++    return amxmm::tsupported(s0->ne[0], s1->ne[1], s0->ne[1]);
++}
++
++static bool mm_eligible(const ggml_tensor * dst) {
++    const ggml_tensor * s0 = dst->src[0];
++    const ggml_tensor * s1 = dst->src[1];
++    if (mm_conv_mode(dst)) return true;
++    if (!mm_on() || s1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) return false;
++    if (s0->extra != nullptr || s0->ne[2] != 1 || s0->ne[3] != 1) return false;
++    if (s0->nb[0] != ggml_type_size(s0->type) || s1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float)) return false;
++    if (ggml_get_type_traits(s0->type)->to_float == nullptr) return false;
++    if (s0->ne[0] != s1->ne[0] || dst->ne[0] != s0->ne[1]) return false;
++    const int64_t M = s1->ne[1] * s1->ne[2] * s1->ne[3];
++    if (M < mm_min_rows()) return false;
++#ifdef AMX_EXT_INT8
++    if (mm_int8() && mm8_name_ok(s0) && amxmm8::supported(s0->ne[0], s0->ne[1], M)) return true;
++#endif
++    return amxmm::supported(s0->ne[0], s0->ne[1], M);
++}
++
++static bool fa_eligible(const ggml_tensor * dst) {
++    const ggml_tensor * q = dst->src[0];
++    const ggml_tensor * k = dst->src[1];
++    const ggml_tensor * v = dst->src[2];
++    if (!fa_on() || dst->src[3] != nullptr || dst->src[4] != nullptr || dst->src[5] != nullptr) return false;
++    if (q->type != GGML_TYPE_F32 || (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_F32) || v->type != k->type) return false;
++    float max_bias = 0.f, softcap = 0.f;
++    memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
++    memcpy(&softcap, (const float *) dst->op_params + 2, sizeof(float));
++    if (max_bias != 0.f || softcap != 0.f) return false;
++    if (k->ne[0] != v->ne[0] || q->ne[0] != k->ne[0] || k->ne[1] != v->ne[1]) return false;
++    if (q->ne[2] % k->ne[2] != 0 || k->ne[2] != v->ne[2] || q->ne[3] != k->ne[3] || k->ne[3] != v->ne[3]) return false;
++    if (q->nb[0] != sizeof(float) || k->nb[0] != ggml_type_size(k->type) || v->nb[0] != ggml_type_size(v->type)) return false;
++    return amxfa::supported((int) q->ne[0], q->ne[1], k->ne[1]);
++}
++
++static size_t mm_need(const ggml_tensor * dst, int nth) {
++    const ggml_tensor * s0 = dst->src[0];
++    const ggml_tensor * s1 = dst->src[1];
++    if (mm_conv_mode(dst)) return amxmm::twork_size(s0->ne[0], s1->ne[1], nth) + 64;
++    const int64_t M = s1->ne[1] * s1->ne[2] * s1->ne[3];
++#ifdef AMX_EXT_INT8
++    if (mm_int8() && mm8_name_ok(s0) && amxmm8::supported(s0->ne[0], s0->ne[1], M)) return amxmm8::work_size(s0->ne[0], s0->ne[1], M, nth) + 64;
++#endif
++    return amxmm::work_size(s0->ne[0], s0->ne[1], M, nth) + 64;
++}
++
++// window hint written by the caller in op_params 8..13 (magic, n_txt, gw, gh, win, shift)
++static void fa_window(const ggml_tensor * dst, amxfa::args & a) {
++    const int32_t * op = dst->op_params;
++    if (op[8] != 0x57494E44 || env_int("GGML_AMX_EXT_WINDOW", 1) == 0) return;
++    const int n_txt = op[9], gw = op[10], gh = op[11], win = op[12], shift = op[13];
++    if (n_txt < 0 || a.Lq != a.Lk || win == 0) return;
++    if (win < 0) {
++        // blocks mode: consecutive blocks of -win image tokens
++        if (n_txt >= a.Lq) return;
++        a.n_txt = n_txt;  a.win = win;
++        return;
++    }
++    if (gw <= 0 || gh <= 0 || shift < 0 || shift >= win) return;
++    if ((int64_t) a.Lq != (int64_t) n_txt + (int64_t) gw * gh) return;
++    a.n_txt = n_txt;  a.gw = gw;  a.gh = gh;  a.win = win;  a.shift = shift;
++}
++
++static amxfa::args fa_args(const ggml_tensor * dst) {
++    const ggml_tensor * q = dst->src[0];
++    const ggml_tensor * k = dst->src[1];
++    const ggml_tensor * v = dst->src[2];
++    amxfa::args a{};
++    a.q = (const char *) q->data;  a.nbq1 = q->nb[1];  a.nbq2 = q->nb[2];  a.nbq3 = q->nb[3];
++    a.k = (const char *) k->data;  a.nbk1 = k->nb[1];  a.nbk2 = k->nb[2];  a.nbk3 = k->nb[3];
++    a.v = (const char *) v->data;  a.nbv1 = v->nb[1];  a.nbv2 = v->nb[2];  a.nbv3 = v->nb[3];
++    a.k_f16 = k->type == GGML_TYPE_F16;  a.v_f16 = v->type == GGML_TYPE_F16;
++    a.dst = (char *) dst->data;  a.nb1 = dst->nb[1];  a.nb2 = dst->nb[2];  a.nb3 = dst->nb[3];
++    a.D = (int) q->ne[0];  a.Lq = (int) q->ne[1];  a.Lk = (int) k->ne[1];
++    a.Hq = (int) q->ne[2];  a.Hkv = (int) k->ne[2];  a.N = (int) q->ne[3];
++    memcpy(&a.scale, (const float *) dst->op_params + 0, sizeof(float));
++    fa_window(dst, a);
++    return a;
++}
++
++static size_t fa_need(const ggml_tensor * dst, int nth) {
++    const amxfa::args a = fa_args(dst);
++    return amxfa::shared_size(a.D, amxfa::keys_packed(a)) + (size_t) nth * amxfa::thread_size(a.D) + 128;
++}
++
++// the plan only depends on the sequence shape and the window; every thread keeps its own copy
++static const amxfa::plan & fa_plan(const amxfa::args & a) {
++    struct cached { int Lq, Lk, n_txt, gw, gh, win, shift; amxfa::plan p; };
++    static thread_local cached c{-1, -1, 0, 0, 0, 0, 0, {}};
++    if (c.Lq != a.Lq || c.Lk != a.Lk || c.n_txt != a.n_txt || c.gw != a.gw || c.gh != a.gh || c.win != a.win || c.shift != a.shift) {
++        amxfa::make_plan(a, c.p);
++        c.Lq = a.Lq;  c.Lk = a.Lk;  c.n_txt = a.n_txt;  c.gw = a.gw;  c.gh = a.gh;  c.win = a.win;  c.shift = a.shift;
++    }
++    return c.p;
++}
++
++static uint8_t * align64(void * p) { return (uint8_t *) (((uintptr_t) p + 63) & ~(uintptr_t) 63); }
++
++extern "C" size_t ggml_amx_ext_mul_mat_wsize(const ggml_tensor * dst, int n_tasks) {
++    return mm_eligible(dst) ? mm_need(dst, n_tasks) : 0;
++}
++
++extern "C" size_t ggml_amx_ext_flash_attn_wsize(const ggml_tensor * dst, int n_tasks) {
++    return fa_eligible(dst) ? fa_need(dst, n_tasks) : 0;
++}
++
++extern "C" bool ggml_amx_ext_mul_mat(const ggml_compute_params * params, ggml_tensor * dst) {
++    if (params->use_ref || !mm_eligible(dst) || params->wsize < mm_need(dst, params->nth)) return false;
++    const ggml_tensor * s0 = dst->src[0];
++    const ggml_tensor * s1 = dst->src[1];
++    if (mm_conv_mode(dst)) {
++        amxmm::targs t{};
++        t.w = (const char *) s1->data;  t.nbw1 = s1->nb[1];  t.K = s1->ne[0];  t.N = s1->ne[1];  t.w_f16 = s1->type == GGML_TYPE_F16;
++        t.x = (const char *) s0->data;  t.nbx1 = s0->nb[1];  t.M = s0->ne[1];  t.x_f16 = s0->type == GGML_TYPE_F16;
++        t.y = (char *) dst->data;  t.nby1 = dst->nb[1];
++        amxmm::run_t(t, params->ith, params->nth, align64(params->wdata), [params] { ggml_barrier(params->threadpool); });
++        return true;
++    }
++#ifdef AMX_EXT_INT8
++    if (mm_int8() && mm8_name_ok(s0) && amxmm8::supported(s0->ne[0], s0->ne[1], s1->ne[1] * s1->ne[2] * s1->ne[3])) {
++        amxmm8::args b{};
++        b.w = (const char *) s0->data;  b.nbw1 = s0->nb[1];
++        b.to_float = (amxmm8::to_float_t) ggml_get_type_traits(s0->type)->to_float;
++        b.K = s0->ne[0];  b.N = s0->ne[1];
++        b.x = (const char *) s1->data;  b.nbx1 = s1->nb[1];  b.nbx2 = s1->nb[2];  b.nbx3 = s1->nb[3];
++        b.ne11 = s1->ne[1];  b.ne12 = s1->ne[2];  b.ne13 = s1->ne[3];
++        b.y = (char *) dst->data;  b.nby1 = dst->nb[1];  b.nby2 = dst->nb[2];  b.nby3 = dst->nb[3];
++        b.alpha = mm8_alpha();
++        amxmm8::run(b, params->ith, params->nth, align64(params->wdata), [params] { ggml_barrier(params->threadpool); });
++        return true;
++    }
++#endif
++    amxmm::args a{};
++    a.w = (const char *) s0->data;  a.nbw1 = s0->nb[1];
++    a.to_float = (amxmm::to_float_t) ggml_get_type_traits(s0->type)->to_float;
++    a.K = s0->ne[0];  a.N = s0->ne[1];
++    a.ptq1 = s0->type == GGML_TYPE_PTQ1_0 && a.K % 128 == 0;
++    a.x = (const char *) s1->data;  a.nbx1 = s1->nb[1];  a.nbx2 = s1->nb[2];  a.nbx3 = s1->nb[3];
++    a.ne11 = s1->ne[1];  a.ne12 = s1->ne[2];  a.ne13 = s1->ne[3];
++    a.y = (char *) dst->data;  a.nby1 = dst->nb[1];  a.nby2 = dst->nb[2];  a.nby3 = dst->nb[3];
++    amxmm::run(a, params->ith, params->nth, align64(params->wdata), [params] { ggml_barrier(params->threadpool); });
++    return true;
++}
++
++// CONV_2D (direct): kernel src0 [KW, KH, IC, OC] f16/f32, input src1 [W, H, C, N] f32; implicit GEMM, no im2col
++static bool conv_args(const ggml_tensor * dst, amxconv::args & a) {
++    static const bool on = env_int("GGML_AMX_EXT_CONV", 1) != 0;
++    const ggml_tensor * k = dst->src[0];
++    const ggml_tensor * x = dst->src[1];
++    if (!on || !amx_on() || dst->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32) return false;
++    if ((k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_F32) || !ggml_is_contiguous(k)) return false;
++    if (x->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float) || x->ne[2] != k->ne[2] || dst->ne[2] != k->ne[3]) return false;
++    a = amxconv::args{};
++    a.w = (const char *) k->data;  a.w_f16 = k->type == GGML_TYPE_F16;
++    a.KW = k->ne[0];  a.KH = k->ne[1];  a.IC = k->ne[2];  a.OC = k->ne[3];
++    a.x = (const char *) x->data;  a.nbx1 = x->nb[1];  a.nbx2 = x->nb[2];  a.nbx3 = x->nb[3];
++    a.W = x->ne[0];  a.H = x->ne[1];  a.N = x->ne[3];
++    a.y = (char *) dst->data;  a.nby1 = dst->nb[1];  a.nby2 = dst->nb[2];  a.nby3 = dst->nb[3];
++    a.OW = dst->ne[0];  a.OH = dst->ne[1];
++    a.sx = dst->op_params[0];  a.sy = dst->op_params[1];  a.px = dst->op_params[2];  a.py = dst->op_params[3];
++    a.dx = dst->op_params[4];  a.dy = dst->op_params[5];
++    if (dst->ne[3] != a.N || a.sx < 1 || a.sy < 1 || a.dx < 1 || a.dy < 1) return false;
++    return amxconv::supported(a);
++}
++
++extern "C" size_t ggml_amx_ext_conv_2d_wsize(const ggml_tensor * dst, int n_tasks) {
++    amxconv::args a;
++    return conv_args(dst, a) ? amxconv::work_size(a, n_tasks) + 64 : 0;
++}
++
++extern "C" bool ggml_amx_ext_conv_2d(const ggml_compute_params * params, ggml_tensor * dst) {
++    amxconv::args a;
++    if (params->use_ref || !conv_args(dst, a) || params->wsize < amxconv::work_size(a, params->nth) + 64) return false;
++    amxconv::run(a, params->ith, params->nth, align64(params->wdata), [params] { ggml_barrier(params->threadpool); });
++    return true;
++}
++
++extern "C" bool ggml_amx_ext_flash_attn(const ggml_compute_params * params, ggml_tensor * dst) {
++    if (params->use_ref || !fa_eligible(dst) || params->wsize < fa_need(dst, params->nth)) return false;
++    const amxfa::args a = fa_args(dst);
++    const amxfa::plan & p = fa_plan(a);
++    uint8_t * shared = align64(params->wdata);
++    uint8_t * per_thread = align64(shared + amxfa::shared_size(a.D, p.keys_total));
++    amxfa::run(a, p, params->ith, params->nth, shared, per_thread, [params] { ggml_barrier(params->threadpool); });
++    return true;
++}
++
++#else
++
++extern "C" size_t ggml_amx_ext_mul_mat_wsize(const ggml_tensor *, int) { return 0; }
++extern "C" size_t ggml_amx_ext_flash_attn_wsize(const ggml_tensor *, int) { return 0; }
++extern "C" size_t ggml_amx_ext_conv_2d_wsize(const ggml_tensor *, int) { return 0; }
++extern "C" bool ggml_amx_ext_conv_2d(const ggml_compute_params *, ggml_tensor *) { return false; }
++extern "C" bool ggml_amx_ext_mul_mat(const ggml_compute_params *, ggml_tensor *) { return false; }
++extern "C" bool ggml_amx_ext_flash_attn(const ggml_compute_params *, ggml_tensor *) { return false; }
++
++#endif
+diff --git a/ggml/src/ggml-cpu/amx/amx-ext.h b/ggml/src/ggml-cpu/amx/amx-ext.h
+new file mode 100644
+index 0000000..e20c142
+--- /dev/null
++++ b/ggml/src/ggml-cpu/amx/amx-ext.h
+@@ -0,0 +1,22 @@
++#pragma once
++// AMX bf16 kernels for MUL_MAT, FLASH_ATTN_EXT and CONV_2D (see amx-ext.cpp)
++#include "ggml.h"
++#include "ggml-cpu-impl.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// both return true when the op was computed here; all threads take the same decision
++bool ggml_amx_ext_mul_mat(const struct ggml_compute_params * params, struct ggml_tensor * dst);
++bool ggml_amx_ext_flash_attn(const struct ggml_compute_params * params, struct ggml_tensor * dst);
++bool ggml_amx_ext_conv_2d(const struct ggml_compute_params * params, struct ggml_tensor * dst);
++
++// extra work buffer bytes the op needs on this path (0 when the path is not taken)
++size_t ggml_amx_ext_mul_mat_wsize(const struct ggml_tensor * dst, int n_tasks);
++size_t ggml_amx_ext_flash_attn_wsize(const struct ggml_tensor * dst, int n_tasks);
++size_t ggml_amx_ext_conv_2d_wsize(const struct ggml_tensor * dst, int n_tasks);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/ggml/src/ggml-cpu/amx/amx-fa.h b/ggml/src/ggml-cpu/amx/amx-fa.h
+new file mode 100644
+index 0000000..ad686a9
+--- /dev/null
++++ b/ggml/src/ggml-cpu/amx/amx-fa.h
+@@ -0,0 +1,417 @@
++// AMX bf16 flash attention (forward, no mask) for x86 CPUs with AMX-BF16.
++//
++// S = Q K^T and O = P V run on AMX tiles in bf16 with f32 accumulation;
++// the online softmax runs in AVX-512 f32. Work is split per (batch, kv head):
++// all threads pack K and V of that head into tile layouts (shared), meet at a
++// barrier, then take 64-query blocks round-robin.
++#pragma once
++
++#if defined(__AMX_BF16__) && defined(__AMX_TILE__) && defined(__AVX512BF16__)
++
++#include <immintrin.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++namespace amxfa {
++
++constexpr int QB  = 64;   // queries per work item
++constexpr int KVB = 256;  // keys per softmax block
++
++struct alignas(64) tilecfg {
++    uint8_t  palette, start;
++    uint8_t  reserved[14];
++    uint16_t colsb[16];
++    uint8_t  rows[16];
++};
++
++inline bool init() {
++    static const bool ok = syscall(SYS_arch_prctl, 0x1023 /* ARCH_REQ_XCOMP_PERM */, 18 /* XTILEDATA */) == 0;
++    return ok;
++}
++
++inline void load_config() {
++    tilecfg c;
++    memset(&c, 0, sizeof c);
++    c.palette = 1;
++    for (int i = 0; i < 8; i++) {
++        c.rows[i]  = 16;
++        c.colsb[i] = 64;
++    }
++    _tile_loadconfig(&c);
++}
++
++inline uint16_t f2bf(float f) {
++    uint32_t u;
++    memcpy(&u, &f, 4);
++    u += 0x7FFFu + ((u >> 16) & 1u);
++    return (uint16_t) (u >> 16);
++}
++
++inline float h2f(uint16_t h) { return _cvtsh_ss(h); }
++
++// C[32x32] f32 (ldc floats) = A[32 x 32*ks] bf16 row-major (lda bytes) * B, B two packed 16-column groups
++static inline void mk32(const uint8_t * A, long lda, const uint8_t * B0, const uint8_t * B1, int ks, float * C, long ldc) {
++    _tile_zero(0);
++    _tile_zero(1);
++    _tile_zero(2);
++    _tile_zero(3);
++    for (int s = 0; s < ks; s++) {
++        _tile_loadd(4, A + s * 64, lda);
++        _tile_loadd(5, A + 16 * lda + s * 64, lda);
++        _tile_loadd(6, B0 + s * 1024, 64);
++        _tile_loadd(7, B1 + s * 1024, 64);
++        _tile_dpbf16ps(0, 4, 6);
++        _tile_dpbf16ps(1, 4, 7);
++        _tile_dpbf16ps(2, 5, 6);
++        _tile_dpbf16ps(3, 5, 7);
++    }
++    _tile_stored(0, C, ldc * 4);
++    _tile_stored(1, C + 16, ldc * 4);
++    _tile_stored(2, C + 16 * ldc, ldc * 4);
++    _tile_stored(3, C + 16 * ldc + 16, ldc * 4);
++}
++
++// C[32x32] += A * B (C loaded from and stored to memory)
++static inline void mk32acc(const uint8_t * A, long lda, const uint8_t * B0, const uint8_t * B1, int ks, float * C, long ldc) {
++    _tile_loadd(0, C, ldc * 4);
++    _tile_loadd(1, C + 16, ldc * 4);
++    _tile_loadd(2, C + 16 * ldc, ldc * 4);
++    _tile_loadd(3, C + 16 * ldc + 16, ldc * 4);
++    for (int s = 0; s < ks; s++) {
++        _tile_loadd(4, A + s * 64, lda);
++        _tile_loadd(5, A + 16 * lda + s * 64, lda);
++        _tile_loadd(6, B0 + s * 1024, 64);
++        _tile_loadd(7, B1 + s * 1024, 64);
++        _tile_dpbf16ps(0, 4, 6);
++        _tile_dpbf16ps(1, 4, 7);
++        _tile_dpbf16ps(2, 5, 6);
++        _tile_dpbf16ps(3, 5, 7);
++    }
++    _tile_stored(0, C, ldc * 4);
++    _tile_stored(1, C + 16, ldc * 4);
++    _tile_stored(2, C + 16 * ldc, ldc * 4);
++    _tile_stored(3, C + 16 * ldc + 16, ldc * 4);
++}
++
++static inline __m512 exp2_ps(__m512 x) {
++    // 2^x, x <= 0; degree-3 fit on [0,1), max relative error 1.3e-4 (P is stored in bf16)
++    x         = _mm512_max_ps(x, _mm512_set1_ps(-126.f));
++    __m512 xi = _mm512_roundscale_ps(x, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
++    __m512 f  = _mm512_sub_ps(x, xi);
++    __m512 p  = _mm512_set1_ps(7.73806401e-02f);
++    p         = _mm512_fmadd_ps(p, f, _mm512_set1_ps(2.26940114e-01f));
++    p         = _mm512_fmadd_ps(p, f, _mm512_set1_ps(6.95430020e-01f));
++    p         = _mm512_fmadd_ps(p, f, _mm512_set1_ps(1.0f));
++    return _mm512_scalef_ps(p, xi);
++}
++
++struct args {
++    const char * q;  size_t nbq1, nbq2, nbq3;   // f32 [D, Lq, Hq, N]
++    const char * k;  size_t nbk1, nbk2, nbk3;   // f16 or f32 [D, Lk, Hkv, N]
++    const char * v;  size_t nbv1, nbv2, nbv3;
++    bool k_f16, v_f16;
++    char * dst;      size_t nb1, nb2, nb3;      // f32 [D, Hq, Lq, N]
++    int D, Lq, Lk, Hq, Hkv, N;
++    float scale;
++    // windowed attention (win > 0): tokens [0, n_txt) are text and attend to every key; image token
++    // n_txt + y*gw + x attends to the text keys and the keys of its win x win window, the window grid
++    // offset by shift (windows at the borders are clipped). Lq == Lk == n_txt + gw*gh.
++    // win < 0: blocks mode, image tokens form consecutive blocks of -win tokens (gw, gh, shift unused).
++    int n_txt = 0, gw = 0, gh = 0, win = 0, shift = 0;
++};
++
++// a segment: these queries attend to these keys; keys are packed at key offset koff (multiple of 32)
++struct segment {
++    const int32_t * q; int nq;
++    const int32_t * k; int nk;
++    int64_t koff;
++};
++
++struct plan {
++    std::vector<int32_t> idx;        // query and key index lists of every segment
++    std::vector<segment> seg;
++    int64_t keys_total = 0;          // padded
++};
++
++inline void make_plan(const args & a, plan & p) {
++    p.idx.clear(); p.seg.clear(); p.keys_total = 0;
++    struct span { int64_t qo, nq, ko, nk; };
++    std::vector<span> sp;
++    auto add = [&](const std::vector<int32_t> & q, const std::vector<int32_t> & k) {
++        span s{(int64_t) p.idx.size(), (int64_t) q.size(), 0, (int64_t) k.size()};
++        p.idx.insert(p.idx.end(), q.begin(), q.end());
++        s.ko = (int64_t) p.idx.size();
++        p.idx.insert(p.idx.end(), k.begin(), k.end());
++        sp.push_back(s);
++    };
++    if (a.win < 0) {
++        std::vector<int32_t> q, k;
++        if (a.n_txt > 0) {
++            q.resize(a.n_txt); k.resize(a.Lk);
++            for (int i = 0; i < a.n_txt; i++) q[i] = i;
++            for (int i = 0; i < a.Lk; i++) k[i] = i;
++            add(q, k);
++        }
++        for (int b0 = a.n_txt; b0 < a.Lq; b0 -= a.win) {
++            const int b1 = std::min(a.Lq, b0 - a.win);
++            q.clear(); k.clear();
++            for (int i = 0; i < a.n_txt; i++) k.push_back(i);
++            for (int i = b0; i < b1; i++) { q.push_back(i); k.push_back(i); }
++            add(q, k);
++        }
++    } else if (a.win == 0) {
++        std::vector<int32_t> q(a.Lq), k(a.Lk);
++        for (int i = 0; i < a.Lq; i++) q[i] = i;
++        for (int i = 0; i < a.Lk; i++) k[i] = i;
++        add(q, k);
++    } else {
++        std::vector<int32_t> q, k;
++        if (a.n_txt > 0) {
++            q.resize(a.n_txt); k.resize(a.Lk);
++            for (int i = 0; i < a.n_txt; i++) q[i] = i;
++            for (int i = 0; i < a.Lk; i++) k[i] = i;
++            add(q, k);
++        }
++        for (int y0 = a.shift > 0 ? a.shift - a.win : 0; y0 < a.gh; y0 += a.win)
++            for (int x0 = a.shift > 0 ? a.shift - a.win : 0; x0 < a.gw; x0 += a.win) {
++                const int xa = std::max(0, x0), xb = std::min(a.gw, x0 + a.win);
++                const int ya = std::max(0, y0), yb = std::min(a.gh, y0 + a.win);
++                if (xa >= xb || ya >= yb) continue;
++                q.clear(); k.clear();
++                for (int i = 0; i < a.n_txt; i++) k.push_back(i);
++                for (int y = ya; y < yb; y++)
++                    for (int x = xa; x < xb; x++) {
++                        q.push_back(a.n_txt + y * a.gw + x);
++                        k.push_back(a.n_txt + y * a.gw + x);
++                    }
++                add(q, k);
++            }
++    }
++    for (auto & s : sp) {
++        segment g{p.idx.data() + s.qo, (int) s.nq, p.idx.data() + s.ko, (int) s.nk, p.keys_total};
++        p.seg.push_back(g);
++        p.keys_total += (s.nk + 31) / 32 * 32;
++    }
++}
++
++inline int64_t lpad(int64_t Lk) { return (Lk + 31) / 32 * 32; }
++
++// keys packed per head: every segment's keys, each padded to 32
++inline int64_t keys_packed(const args & a) {
++    if (a.win == 0) return lpad(a.Lk);
++    if (a.win < 0) {
++        int64_t t = a.n_txt > 0 ? lpad(a.Lk) : 0;
++        for (int b0 = a.n_txt; b0 < a.Lq; b0 -= a.win) t += lpad((int64_t) a.n_txt + std::min(a.Lq, b0 - a.win) - b0);
++        return t;
++    }
++    int64_t t = a.n_txt > 0 ? lpad(a.Lk) : 0;
++    for (int y0 = a.shift > 0 ? a.shift - a.win : 0; y0 < a.gh; y0 += a.win)
++        for (int x0 = a.shift > 0 ? a.shift - a.win : 0; x0 < a.gw; x0 += a.win) {
++            const int w = std::min(a.gw, x0 + a.win) - std::max(0, x0), h = std::min(a.gh, y0 + a.win) - std::max(0, y0);
++            if (w > 0 && h > 0) t += lpad((int64_t) a.n_txt + (int64_t) w * h);
++        }
++    return t;
++}
++
++inline size_t shared_size(int D, int64_t keys) { return (size_t) 2 * keys * D * 2 + 128; }
++
++inline size_t thread_size(int D) {
++    return (size_t) QB * D * 2 + (size_t) QB * KVB * 4 + (size_t) QB * KVB * 2 + (size_t) QB * D * 4 * 2 + QB * 4 * 2 + 64 * 8;
++}
++
++inline bool supported(int D, int64_t Lq, int64_t Lk) {
++    return D % 32 == 0 && D <= 256 && Lq >= 32 && Lk >= 32;
++}
++
++static inline void load_row_bf16(const char * src, bool f16, int n, uint16_t * out) {
++    for (int i = 0; i < n; i += 16) {
++        __m512 x = f16 ? _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) ((const uint16_t *) src + i)))
++                       : _mm512_loadu_ps((const float *) src + i);
++        _mm256_storeu_si256((__m256i *) (out + i), (__m256i) _mm512_cvtneps_pbh(x));
++    }
++}
++
++// pack key blocks [b0, b1) (32 keys each, numbered over all segments) of one head:
++// Kp[key group][dim step] tiles (row = dim pair, col = key), Vp[dim group][key step] tiles (row = key pair, col = dim)
++static void pack_kv(const args & a, const plan & p, const char * kh, const char * vh, int64_t b0, int64_t b1, uint8_t * Kp, uint8_t * Vp) {
++    const int D  = a.D;
++    const int ks = D / 32;
++    const int64_t nsteps = p.keys_total / 32;
++    uint16_t rows[32][256];
++    size_t si = 0;
++    for (int64_t kb = b0 * 32; kb < b1 * 32; kb += 32) {
++        while (si + 1 < p.seg.size() && p.seg[si + 1].koff <= kb) si++;
++        while (si > 0 && p.seg[si].koff > kb) si--;
++        const segment & g = p.seg[si];
++        const int64_t local = kb - g.koff;
++        for (int r = 0; r < 32; r++) {
++            const int64_t j = local + r;
++            if (j < g.nk) load_row_bf16(kh + (int64_t) g.k[j] * a.nbk1, a.k_f16, D, rows[r]);
++            else memset(rows[r], 0, D * 2);
++        }
++        for (int gg = 0; gg < 2; gg++) {
++            const int64_t kg = kb / 16 + gg;
++            for (int s = 0; s < ks; s++) {
++                uint32_t * t = (uint32_t *) (Kp + ((size_t) kg * ks + s) * 1024);
++                for (int pp = 0; pp < 16; pp++)
++                    for (int n = 0; n < 16; n++) {
++                        uint32_t w;
++                        memcpy(&w, &rows[gg * 16 + n][s * 32 + 2 * pp], 4);
++                        t[pp * 16 + n] = w;
++                    }
++            }
++        }
++        for (int r = 0; r < 32; r++) {
++            const int64_t j = local + r;
++            if (j < g.nk) load_row_bf16(vh + (int64_t) g.k[j] * a.nbv1, a.v_f16, D, rows[r]);
++            else memset(rows[r], 0, D * 2);
++        }
++        const int64_t kstep = kb / 32;
++        for (int dg = 0; dg < D / 16; dg++) {
++            uint16_t * t = (uint16_t *) (Vp + ((size_t) dg * nsteps + kstep) * 1024);
++            for (int pp = 0; pp < 16; pp++)
++                for (int n = 0; n < 16; n++) {
++                    t[pp * 32 + n * 2]     = rows[2 * pp][dg * 16 + n];
++                    t[pp * 32 + n * 2 + 1] = rows[2 * pp + 1][dg * 16 + n];
++                }
++        }
++    }
++}
++
++// one block of QB queries of one q head against all keys of its kv head
++static void attend(const args & a, const plan & p, const segment & g, const char * qh, int64_t q0, char * dsth, const uint8_t * Kp, const uint8_t * Vp, uint8_t * ws) {
++    const int D  = a.D;
++    const int ks = D / 32;
++    const int64_t L      = lpad(g.nk);          // this segment's padded keys
++    const int64_t nsteps = p.keys_total / 32;
++    const int64_t kbase  = g.koff;
++    uint16_t * Qa   = (uint16_t *) ws;
++    float *    S    = (float *) (ws + (size_t) QB * D * 2);
++    uint16_t * P    = (uint16_t *) ((uint8_t *) S + (size_t) QB * KVB * 4);
++    float *    Ot   = (float *) ((uint8_t *) P + (size_t) QB * KVB * 2);
++    float *    Oa   = Ot + QB * D;
++    float *    m    = Oa + QB * D;
++    float *    l    = m + QB;
++
++    const int nq = (int) std::min<int64_t>(QB, g.nq - q0);
++    const float qs = a.scale * 1.4426950408889634f;
++    for (int r = 0; r < QB; r++) {
++        uint16_t * out = Qa + r * D;
++        if (r < nq) {
++            const float * src = (const float *) (qh + (int64_t) g.q[q0 + r] * a.nbq1);
++            for (int i = 0; i < D; i += 16) {
++                __m512 x = _mm512_mul_ps(_mm512_loadu_ps(src + i), _mm512_set1_ps(qs));
++                _mm256_storeu_si256((__m256i *) (out + i), (__m256i) _mm512_cvtneps_pbh(x));
++            }
++        } else {
++            memset(out, 0, D * 2);
++        }
++        m[r] = -INFINITY;
++        l[r] = 0.f;
++    }
++    memset(Oa, 0, sizeof(float) * QB * D);
++
++    for (int64_t kb = 0; kb < L; kb += KVB) {
++        const int nk  = (int) std::min<int64_t>(KVB, L - kb);       // multiple of 32
++        const int nkv = (int) std::min<int64_t>(KVB, g.nk - kb);    // valid keys
++        // S[QB x nk] = Qa * K^T
++        for (int i = 0; i < QB; i += 32)
++            for (int j = 0; j < nk; j += 32) {
++                const int64_t kg = (kbase + kb + j) / 16;
++                mk32((const uint8_t *) (Qa + i * D), D * 2, Kp + (size_t) kg * ks * 1024, Kp + (size_t) (kg + 1) * ks * 1024, ks,
++                     S + (size_t) i * KVB + j, KVB);
++            }
++        // online softmax, P in bf16 (row = query, col = key)
++        for (int r = 0; r < QB; r++) {
++            float *    srow = S + (size_t) r * KVB;
++            uint16_t * prow = P + (size_t) r * KVB;
++            __m512 mx = _mm512_set1_ps(-INFINITY);
++            int j = 0;
++            for (; j + 16 <= nkv; j += 16) mx = _mm512_max_ps(mx, _mm512_loadu_ps(srow + j));
++            if (j < nkv) {
++                __mmask16 mk = (__mmask16) ((1u << (nkv - j)) - 1);
++                mx = _mm512_mask_max_ps(mx, mk, mx, _mm512_maskz_loadu_ps(mk, srow + j));
++            }
++            const float bm   = _mm512_reduce_max_ps(mx);
++            // lazy rescale: keep the running max while the block stays within 2^8 of it
++            const float mnew = bm <= m[r] + 8.f ? m[r] : std::max(m[r], bm);
++            const float corr = m[r] == -INFINITY ? 0.f : exp2f(m[r] - mnew);
++            m[r] = mnew;
++            const __m512 vm = _mm512_set1_ps(mnew);
++            __m512 sum = _mm512_setzero_ps();
++            for (j = 0; j < nk; j += 16) {
++                __m512 e = exp2_ps(_mm512_sub_ps(_mm512_loadu_ps(srow + j), vm));
++                if (j + 16 > nkv) {
++                    const int valid = std::max(0, nkv - j);
++                    __mmask16 mk = (__mmask16) ((1u << valid) - 1);
++                    e = _mm512_maskz_mov_ps(mk, e);
++                }
++                sum = _mm512_add_ps(sum, e);
++                _mm256_storeu_si256((__m256i *) (prow + j), (__m256i) _mm512_cvtneps_pbh(e));
++            }
++            l[r] = l[r] * corr + _mm512_reduce_add_ps(sum);
++            if (corr != 1.f) {
++                float * o = Oa + (size_t) r * D;
++                const __m512 vc = _mm512_set1_ps(corr);
++                for (int d = 0; d < D; d += 16) _mm512_storeu_ps(o + d, _mm512_mul_ps(_mm512_loadu_ps(o + d), vc));
++            }
++        }
++        // Ot[QB x D] = P * V
++        const int kst = nk / 32;
++        for (int i = 0; i < QB; i += 32)
++            for (int d = 0; d < D; d += 32) {
++                const uint8_t * B0 = Vp + ((size_t) (d / 16) * nsteps + (kbase + kb) / 32) * 1024;
++                const uint8_t * B1 = Vp + ((size_t) (d / 16 + 1) * nsteps + (kbase + kb) / 32) * 1024;
++                mk32acc((const uint8_t *) (P + (size_t) i * KVB), KVB * 2, B0, B1, kst, Oa + (size_t) i * D + d, D);
++            }
++    }
++    for (int r = 0; r < nq; r++) {
++        float * out = (float *) (dsth + (int64_t) g.q[q0 + r] * a.nb2);
++        const __m512 inv = _mm512_set1_ps(1.f / l[r]);
++        for (int d = 0; d < D; d += 16) _mm512_storeu_ps(out + d, _mm512_mul_ps(_mm512_loadu_ps(Oa + (size_t) r * D + d), inv));
++    }
++}
++
++// shared: shared_size(D, keys_packed(a)) bytes; per_thread: nth * thread_size(D) bytes, both 64-aligned.
++// p: make_plan(a, p), the same for every thread (build it once, before the threads start, or per thread).
++template <class Barrier>
++void run(const args & a, const plan & p, int ith, int nth, uint8_t * shared, uint8_t * per_thread, Barrier && barrier) {
++    load_config();
++    uint8_t * Kp = shared;
++    uint8_t * Vp = shared + (size_t) p.keys_total * a.D * 2;
++    uint8_t * ws = per_thread + (size_t) ith * thread_size(a.D);
++    const int rk  = a.Hq / a.Hkv;
++    const int64_t nkb = p.keys_total / 32;
++    // work items: (q head in group, segment, query block)
++    std::vector<int64_t> item_start(p.seg.size() + 1, 0);
++    for (size_t i = 0; i < p.seg.size(); i++) item_start[i + 1] = item_start[i] + (p.seg[i].nq + QB - 1) / QB;
++    const int64_t per_head = item_start.back();
++    for (int n = 0; n < a.N; n++)
++        for (int hk = 0; hk < a.Hkv; hk++) {
++            const char * kh = a.k + hk * a.nbk2 + n * a.nbk3;
++            const char * vh = a.v + hk * a.nbv2 + n * a.nbv3;
++            pack_kv(a, p, kh, vh, nkb * ith / nth, nkb * (ith + 1) / nth, Kp, Vp);
++            barrier();
++            const int64_t items = (int64_t) rk * per_head;
++            size_t si = 0;
++            for (int64_t it = ith; it < items; it += nth) {
++                const int hq = hk * rk + (int) (it / per_head);
++                const int64_t r = it % per_head;
++                si = std::upper_bound(item_start.begin(), item_start.end(), r) - item_start.begin() - 1;
++                const segment & g = p.seg[si];
++                attend(a, p, g, a.q + hq * a.nbq2 + n * a.nbq3, (r - item_start[si]) * QB, a.dst + hq * a.nb1 + n * a.nb3, Kp, Vp, ws);
++            }
++            barrier();
++        }
++    _tile_release();
++}
++
++}  // namespace amxfa
++
++#endif
+diff --git a/ggml/src/ggml-cpu/amx/amx-mm.h b/ggml/src/ggml-cpu/amx/amx-mm.h
+new file mode 100644
+index 0000000..88f1e9e
+--- /dev/null
++++ b/ggml/src/ggml-cpu/amx/amx-mm.h
+@@ -0,0 +1,243 @@
++// AMX bf16 matmul for ggml-cpu MUL_MAT: Y[M x N] = X[M x K] * W[N x K]^T.
++//
++// Phase 1 (all threads): X rows -> bf16 row-major, W rows (any type with a
++// to_float) -> bf16 tiles in VNNI order. Phase 2: 256x256 output blocks,
++// 32x32 AMX micro kernel over the full K, f32 accumulation.
++#pragma once
++
++#if defined(__AMX_BF16__) && defined(__AMX_TILE__) && defined(__AVX512BF16__)
++
++#include <immintrin.h>
++#include "amx-ptq1.h"
++#include <sys/syscall.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <cstdint>
++#include <cstring>
++
++namespace amxmm {
++
++constexpr int MB = 256;
++constexpr int NB = 256;
++
++typedef void (*to_float_t)(const void * x, float * y, int64_t k);
++
++inline bool init() {
++    static const bool ok = syscall(SYS_arch_prctl, 0x1023, 18) == 0;
++    return ok;
++}
++
++inline void load_config() {
++    struct alignas(64) {
++        uint8_t  palette, start;
++        uint8_t  reserved[14];
++        uint16_t colsb[16];
++        uint8_t  rows[16];
++    } c;
++    memset(&c, 0, sizeof c);
++    c.palette = 1;
++    for (int i = 0; i < 8; i++) {
++        c.rows[i]  = 16;
++        c.colsb[i] = 64;
++    }
++    _tile_loadconfig(&c);
++}
++
++struct args {
++    const char * w;  size_t nbw1;  to_float_t to_float;  int64_t K, N;
++    bool         ptq1 = false;   // w is ptq1_0 (K % 128 == 0): decoded straight to tiles with AVX-512 (amx-ptq1.h)
++    const char * x;  size_t nbx1, nbx2, nbx3;  int64_t ne11, ne12, ne13;   // f32
++    char *       y;  size_t nby1, nby2, nby3;                               // f32
++};
++
++inline int64_t rows(const args & a) { return a.ne11 * a.ne12 * a.ne13; }
++inline int64_t mpad(int64_t M) { return (M + 31) / 32 * 32; }
++
++inline size_t work_size(int64_t K, int64_t N, int64_t M, int nth) {
++    return (size_t) mpad(M) * K * 2 + (size_t) N * K * 2 + (size_t) nth * ((size_t) 16 * K * 4 + 32 * 32 * 4 + 64) + 256;
++}
++
++inline bool supported(int64_t K, int64_t N, int64_t M) {
++    return K % 32 == 0 && N % 32 == 0 && K <= 65536 && M >= 64;
++}
++
++static inline void mk32(const uint8_t * A, long lda, const uint8_t * B0, const uint8_t * B1, int ks, float * C, long ldc) {
++    _tile_zero(0);
++    _tile_zero(1);
++    _tile_zero(2);
++    _tile_zero(3);
++    for (int s = 0; s < ks; s++) {
++        _tile_loadd(4, A + (long) s * 64, lda);
++        _tile_loadd(5, A + 16 * lda + (long) s * 64, lda);
++        _tile_loadd(6, B0 + (long) s * 1024, 64);
++        _tile_loadd(7, B1 + (long) s * 1024, 64);
++        _tile_dpbf16ps(0, 4, 6);
++        _tile_dpbf16ps(1, 4, 7);
++        _tile_dpbf16ps(2, 5, 6);
++        _tile_dpbf16ps(3, 5, 7);
++    }
++    _tile_stored(0, C, ldc * 4);
++    _tile_stored(1, C + 16, ldc * 4);
++    _tile_stored(2, C + 16 * ldc, ldc * 4);
++    _tile_stored(3, C + 16 * ldc + 16, ldc * 4);
++}
++
++static inline void f32_to_bf16(const float * src, uint16_t * dst, int64_t n) {
++    int64_t i = 0;
++    for (; i + 32 <= n; i += 32) {
++        __m512bh b = _mm512_cvtne2ps_pbh(_mm512_loadu_ps(src + i + 16), _mm512_loadu_ps(src + i));
++        _mm512_storeu_si512((void *) (dst + i), (__m512i) b);
++    }
++    for (; i < n; i += 16) {
++        _mm256_storeu_si256((__m256i *) (dst + i), (__m256i) _mm512_cvtneps_pbh(_mm512_loadu_ps(src + i)));
++    }
++}
++
++static inline const char * xrow(const args & a, int64_t r) {
++    const int64_t i11 = r % a.ne11, i12 = (r / a.ne11) % a.ne12, i13 = r / (a.ne11 * a.ne12);
++    return a.x + i11 * a.nbx1 + i12 * a.nbx2 + i13 * a.nbx3;
++}
++
++static inline char * yrow(const args & a, int64_t r) {
++    const int64_t i11 = r % a.ne11, i12 = (r / a.ne11) % a.ne12, i13 = r / (a.ne11 * a.ne12);
++    return a.y + i11 * a.nby1 + i12 * a.nby2 + i13 * a.nby3;
++}
++
++// work: work_size() bytes, 64-aligned
++template <class Barrier>
++void run(const args & a, int ith, int nth, uint8_t * work, Barrier && barrier) {
++    const int64_t M  = rows(a), Mp = mpad(M), K = a.K, N = a.N;
++    const int     ks = (int) (K / 32);
++    uint16_t * Xb = (uint16_t *) work;
++    uint8_t *  Wp = (uint8_t *) (Xb + Mp * K);
++    uint8_t *  tw = Wp + (size_t) N * K * 2;
++    tw = (uint8_t *) (((uintptr_t) tw + 63) & ~(uintptr_t) 63) + (size_t) ith * ((size_t) 16 * K * 4 + 32 * 32 * 4 + 64);
++    float * fbuf = (float *) tw;                    // 16 x K f32
++    float * cbuf = fbuf + 16 * K;                   // 32 x 32 f32
++
++    // phase 1a: X -> bf16
++    for (int64_t r = Mp * ith / nth; r < Mp * (ith + 1) / nth; r++) {
++        if (r < M) f32_to_bf16((const float *) xrow(a, r), Xb + r * K, K);
++        else memset(Xb + r * K, 0, K * 2);
++    }
++    // phase 1b: W -> bf16 VNNI tiles [n group][k step], tile row p = k pair, col = n
++    const int64_t G = N / 16;
++    uint16_t * wb = (uint16_t *) fbuf;  // bf16 rows reuse the front of fbuf after conversion
++    for (int64_t g = G * ith / nth; g < G * (ith + 1) / nth; g++) {
++        if (a.ptq1) {
++            amxptq::pack16_rows(a.w + g * 16 * a.nbw1, a.nbw1, K, Wp + (size_t) g * ks * 1024, wb);
++            continue;
++        }
++        for (int n = 0; n < 16; n++) a.to_float(a.w + (g * 16 + n) * a.nbw1, fbuf + n * K, K);
++        for (int n = 0; n < 16; n++) f32_to_bf16(fbuf + n * K, wb + n * K, K);   // in place, front half
++        amxptq::pack16(wb, K, Wp + (size_t) g * ks * 1024);
++    }
++    barrier();
++
++    // phase 2
++    load_config();
++    const int64_t nmb = (M + MB - 1) / MB, nnb = (N + NB - 1) / NB;
++    for (int64_t u = ith; u < nmb * nnb; u += nth) {
++        const int64_t m0 = (u / nnb) * MB, n0 = (u % nnb) * NB;
++        const int64_t m1 = std::min(m0 + MB, M), n1 = std::min(n0 + NB, N);
++        for (int64_t n = n0; n < n1; n += 32) {
++            const uint8_t * B0 = Wp + (size_t) (n / 16) * ks * 1024;
++            const uint8_t * B1 = B0 + (size_t) ks * 1024;
++            for (int64_t m = m0; m < m1; m += 32) {
++                mk32((const uint8_t *) (Xb + m * K), K * 2, B0, B1, ks, cbuf, 32);
++                const int64_t mr = std::min<int64_t>(32, M - m);
++                for (int64_t r = 0; r < mr; r++) memcpy((float *) yrow(a, m + r) + n, cbuf + r * 32, 32 * 4);
++            }
++        }
++    }
++    _tile_release();
++}
++
++// Transposed ("conv") mode: Y^T is written, i.e. element (m, n) goes to y + n * nby1 + m * 4.
++// For src0 = im2col [K, pixels] (huge, f16/f32) and src1 = kernel [K, OC] (small): X = im2col rows,
++// W = kernel rows. W is packed once; every thread converts its own MBT rows of X into a local
++// buffer, so no pixels x K work buffer is needed.
++struct targs {
++    const char * w;  size_t nbw1;  int64_t K, N;  bool w_f16;   // kernel rows (f16 or f32)
++    const char * x;  size_t nbx1;  int64_t M;     bool x_f16;   // im2col rows (f16 or f32)
++    char *       y;  size_t nby1;                               // f32, row n holds all m
++};
++
++constexpr int MBT = 128;
++
++inline size_t twork_size(int64_t K, int64_t N, int nth) {
++    return (size_t) N * K * 2 + 64 + (size_t) nth * ((size_t) MBT * K * 2 + (size_t) 32 * K * 4 + 32 * 32 * 4 + 128) + 256;
++}
++
++inline bool tsupported(int64_t K, int64_t N, int64_t M) {
++    return K % 32 == 0 && N % 32 == 0 && K <= 16384 && M >= 64;
++}
++
++static inline void row_to_bf16(const char * src, bool f16, uint16_t * dst, int64_t n, float * tmp) {
++    if (f16) {
++        const uint16_t * h = (const uint16_t *) src;
++        for (int64_t i = 0; i < n; i += 16) _mm512_storeu_ps(tmp + i, _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) (h + i))));
++        f32_to_bf16(tmp, dst, n);
++    } else {
++        f32_to_bf16((const float *) src, dst, n);
++    }
++}
++
++template <class Barrier>
++void run_t(const targs & a, int ith, int nth, uint8_t * work, Barrier && barrier) {
++    const int64_t M = a.M, K = a.K, N = a.N;
++    const int     ks = (int) (K / 32);
++    uint8_t * Wp = work;
++    uint8_t * tw = (uint8_t *) (((uintptr_t) (Wp + (size_t) N * K * 2) + 63) & ~(uintptr_t) 63);
++    tw += (size_t) ith * ((size_t) MBT * K * 2 + (size_t) 32 * K * 4 + 32 * 32 * 4 + 128);
++    uint16_t * Xl   = (uint16_t *) tw;                                  // MBT x K bf16
++    float *    fbuf = (float *) (tw + (size_t) MBT * K * 2);            // 32 x K f32 (W conversion / f16 rows)
++    float *    cbuf = fbuf + (size_t) 32 * K;                           // 32 x 32 f32
++
++    // phase 1: W -> bf16 VNNI tiles [n group][k step]
++    const int64_t G = N / 16;
++    uint16_t * wb = (uint16_t *) Xl;
++    for (int64_t g = G * ith / nth; g < G * (ith + 1) / nth; g++) {
++        for (int n = 0; n < 16; n++) row_to_bf16(a.w + (g * 16 + n) * a.nbw1, a.w_f16, wb + n * K, K, fbuf);
++        for (int s = 0; s < ks; s++) {
++            uint32_t * t = (uint32_t *) (Wp + ((size_t) g * ks + s) * 1024);
++            for (int p = 0; p < 16; p++)
++                for (int n = 0; n < 16; n++) {
++                    uint32_t v;
++                    memcpy(&v, wb + n * K + s * 32 + 2 * p, 4);
++                    t[p * 16 + n] = v;
++                }
++        }
++    }
++    barrier();
++
++    // phase 2: m blocks of MBT rows per thread
++    load_config();
++    const int64_t nmb = (M + MBT - 1) / MBT;
++    for (int64_t b = ith; b < nmb; b += nth) {
++        const int64_t m0 = b * MBT, m1 = std::min<int64_t>(m0 + MBT, M);
++        const int64_t mp = (m1 - m0 + 31) / 32 * 32;
++        for (int64_t r = 0; r < mp; r++) {
++            if (m0 + r < m1) row_to_bf16(a.x + (m0 + r) * a.nbx1, a.x_f16, Xl + r * K, K, fbuf);
++            else memset(Xl + r * K, 0, K * 2);
++        }
++        for (int64_t n = 0; n < N; n += 32) {
++            const uint8_t * B0 = Wp + (size_t) (n / 16) * ks * 1024;
++            const uint8_t * B1 = B0 + (size_t) ks * 1024;
++            for (int64_t m = 0; m < mp; m += 32) {
++                mk32((const uint8_t *) (Xl + m * K), K * 2, B0, B1, ks, cbuf, 32);
++                const int64_t mr = std::min<int64_t>(32, m1 - m0 - m);
++                for (int c = 0; c < 32; c++) {
++                    float * yr = (float *) (a.y + (n + c) * a.nby1) + m0 + m;
++                    for (int64_t r = 0; r < mr; r++) yr[r] = cbuf[r * 32 + c];
++                }
++            }
++        }
++    }
++    _tile_release();
++}
++
++}  // namespace amxmm
++
++#endif
+diff --git a/ggml/src/ggml-cpu/amx/amx-mm8.h b/ggml/src/ggml-cpu/amx/amx-mm8.h
+new file mode 100644
+index 0000000..2faedc7
+--- /dev/null
++++ b/ggml/src/ggml-cpu/amx/amx-mm8.h
+@@ -0,0 +1,210 @@
++// AMX int8 matmul for ggml-cpu MUL_MAT: Y[M x N] = X[M x K] * W[N x K]^T, W8A8 with dynamic scales:
++// one scale per X row (token) and one per W row (output channel), int32 accumulation (TDPBSSD).
++//
++// Phase 1 (all threads): X rows -> int8 + scale, W rows (any type with a to_float) -> int8 + scale,
++// packed as VNNI tiles. Phase 2: 256x256 output blocks, 32x32 AMX micro kernel over the full K.
++#pragma once
++
++#if defined(__AMX_INT8__) && defined(__AMX_TILE__) && defined(__AVX512F__)
++
++#include <immintrin.h>
++#include <sys/syscall.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++
++namespace amxmm8 {
++
++constexpr int MB = 256;
++constexpr int NB = 256;
++
++typedef void (*to_float_t)(const void * x, float * y, int64_t k);
++
++inline bool init() {
++    static const bool ok = syscall(SYS_arch_prctl, 0x1023, 18) == 0;
++    return ok;
++}
++
++inline void load_config() {
++    struct alignas(64) {
++        uint8_t  palette, start;
++        uint8_t  reserved[14];
++        uint16_t colsb[16];
++        uint8_t  rows[16];
++    } c;
++    memset(&c, 0, sizeof c);
++    c.palette = 1;
++    for (int i = 0; i < 8; i++) {
++        c.rows[i]  = 16;
++        c.colsb[i] = 64;
++    }
++    _tile_loadconfig(&c);
++}
++
++struct args {
++    const char * w;  size_t nbw1;  to_float_t to_float;  int64_t K, N;
++    const char * x;  size_t nbx1, nbx2, nbx3;  int64_t ne11, ne12, ne13;   // f32
++    char *       y;  size_t nby1, nby2, nby3;                               // f32
++    float        alpha = 0.5f;   // smoothing strength: X[:,k] / c_k, W[:,k] * c_k with c_k = colmax|X[:,k]|^alpha (0 = off)
++};
++
++inline int64_t rows(const args & a) { return a.ne11 * a.ne12 * a.ne13; }
++inline int64_t mpad(int64_t M) { return (M + 31) / 32 * 32; }
++inline size_t al64(size_t n) { return (n + 63) / 64 * 64; }
++inline size_t thread_bytes(int64_t K) { return al64((size_t) 16 * K * 4) + al64((size_t) 16 * K) + 32 * 32 * 4 + 64; }
++
++inline size_t thread_bytes_all(int64_t K) { return thread_bytes(K) + 2 * al64((size_t) K * 4); }
++
++inline size_t work_size(int64_t K, int64_t N, int64_t M, int nth) {
++    return al64((size_t) mpad(M) * K) + al64((size_t) mpad(M) * 4) + al64((size_t) N * K) + al64((size_t) N * 4) +
++           (size_t) nth * thread_bytes_all(K) + 256;
++}
++
++inline bool supported(int64_t K, int64_t N, int64_t M) {
++    return K % 64 == 0 && N % 32 == 0 && K <= 65536 && M >= 64;
++}
++
++static inline void mk32(const uint8_t * A, long lda, const uint8_t * B0, const uint8_t * B1, int ks, int32_t * C, long ldc) {
++    _tile_zero(0);
++    _tile_zero(1);
++    _tile_zero(2);
++    _tile_zero(3);
++    for (int s = 0; s < ks; s++) {
++        _tile_loadd(4, A + (long) s * 64, lda);
++        _tile_loadd(5, A + 16 * lda + (long) s * 64, lda);
++        _tile_loadd(6, B0 + (long) s * 1024, 64);
++        _tile_loadd(7, B1 + (long) s * 1024, 64);
++        _tile_dpbssd(0, 4, 6);
++        _tile_dpbssd(1, 4, 7);
++        _tile_dpbssd(2, 5, 6);
++        _tile_dpbssd(3, 5, 7);
++    }
++    _tile_stored(0, C, ldc * 4);
++    _tile_stored(1, C + 16, ldc * 4);
++    _tile_stored(2, C + 16 * ldc, ldc * 4);
++    _tile_stored(3, C + 16 * ldc + 16, ldc * 4);
++}
++
++// symmetric int8 of one row; returns the scale (value = q * scale)
++static inline float quant_row(const float * src, int8_t * dst, int64_t n) {
++    __m512 mx = _mm512_setzero_ps();
++    for (int64_t i = 0; i < n; i += 16) mx = _mm512_max_ps(mx, _mm512_abs_ps(_mm512_loadu_ps(src + i)));
++    const float amax  = _mm512_reduce_max_ps(mx);
++    const float scale = amax > 0.f ? amax / 127.f : 1.f;
++    const __m512 inv  = _mm512_set1_ps(amax > 0.f ? 127.f / amax : 0.f);
++    for (int64_t i = 0; i < n; i += 16) {
++        __m512i v = _mm512_cvtps_epi32(_mm512_mul_ps(_mm512_loadu_ps(src + i), inv));
++        _mm_storeu_si128((__m128i *) (dst + i), _mm512_cvtsepi32_epi8(v));
++    }
++    return scale;
++}
++
++static inline const char * xrow(const args & a, int64_t r) {
++    const int64_t i11 = r % a.ne11, i12 = (r / a.ne11) % a.ne12, i13 = r / (a.ne11 * a.ne12);
++    return a.x + i11 * a.nbx1 + i12 * a.nbx2 + i13 * a.nbx3;
++}
++
++static inline char * yrow(const args & a, int64_t r) {
++    const int64_t i11 = r % a.ne11, i12 = (r / a.ne11) % a.ne12, i13 = r / (a.ne11 * a.ne12);
++    return a.y + i11 * a.nby1 + i12 * a.nby2 + i13 * a.nby3;
++}
++
++// work: work_size() bytes, 64-aligned
++template <class Barrier>
++void run(const args & a, int ith, int nth, uint8_t * work, Barrier && barrier) {
++    const int64_t M = rows(a), Mp = mpad(M), K = a.K, N = a.N;
++    const int     ks = (int) (K / 64);
++    int8_t *  Xq = (int8_t *) work;
++    float *   sx = (float *) (work + al64((size_t) Mp * K));
++    uint8_t * Wp = (uint8_t *) sx + al64((size_t) Mp * 4);
++    float *   sw = (float *) (Wp + al64((size_t) N * K));
++    uint8_t * base = (uint8_t *) sw + al64((size_t) N * 4);
++    base = (uint8_t *) (((uintptr_t) base + 63) & ~(uintptr_t) 63);
++    uint8_t * tw = base + (size_t) ith * thread_bytes_all(K);
++    float *   fbuf = (float *) tw;                                    // 16 x K f32
++    int8_t *  wq   = (int8_t *) (tw + al64((size_t) 16 * K * 4));     // 16 x K int8
++    int32_t * cbuf = (int32_t *) ((uint8_t *) wq + al64((size_t) 16 * K));
++    float *   cpart = (float *) (tw + thread_bytes(K));               // this thread's column max of X
++    float *   csc   = cpart + al64((size_t) K * 4) / 4;               // smoothing factors c_k (every thread its own copy)
++    const bool smooth = a.alpha > 0.f;
++    const int64_t r0 = Mp * ith / nth, r1 = Mp * (ith + 1) / nth;
++
++    if (smooth) {
++        for (int64_t k = 0; k < K; k += 16) _mm512_storeu_ps(cpart + k, _mm512_setzero_ps());
++        for (int64_t r = r0; r < std::min(r1, M); r++) {
++            const float * x = (const float *) xrow(a, r);
++            for (int64_t k = 0; k < K; k += 16)
++                _mm512_storeu_ps(cpart + k, _mm512_max_ps(_mm512_loadu_ps(cpart + k), _mm512_abs_ps(_mm512_loadu_ps(x + k))));
++        }
++        barrier();
++        for (int64_t k = 0; k < K; k++) {
++            float m = 0.f;
++            for (int t = 0; t < nth; t++) m = std::max(m, ((const float *) (base + (size_t) t * thread_bytes_all(K) + thread_bytes(K)))[k]);
++            csc[k] = std::pow(std::max(m, 1e-6f), a.alpha);
++        }
++    }
++
++    // phase 1a: X -> int8 rows (divided by c_k when smoothing)
++    for (int64_t r = r0; r < r1; r++) {
++        if (r < M) {
++            if (smooth) {
++                const float * x = (const float *) xrow(a, r);
++                for (int64_t k = 0; k < K; k += 16) _mm512_storeu_ps(fbuf + k, _mm512_div_ps(_mm512_loadu_ps(x + k), _mm512_loadu_ps(csc + k)));
++                sx[r] = quant_row(fbuf, Xq + r * K, K);
++            } else {
++                sx[r] = quant_row((const float *) xrow(a, r), Xq + r * K, K);
++            }
++        } else { memset(Xq + r * K, 0, K); sx[r] = 0.f; }
++    }
++    // phase 1b: W -> int8 VNNI tiles [n group][k step]: tile row p = k quad, col = n
++    const int64_t G = N / 16;
++    for (int64_t g = G * ith / nth; g < G * (ith + 1) / nth; g++) {
++        for (int n = 0; n < 16; n++) {
++            a.to_float(a.w + (g * 16 + n) * a.nbw1, fbuf, K);
++            if (smooth)
++                for (int64_t k = 0; k < K; k += 16) _mm512_storeu_ps(fbuf + k, _mm512_mul_ps(_mm512_loadu_ps(fbuf + k), _mm512_loadu_ps(csc + k)));
++            sw[g * 16 + n] = quant_row(fbuf, wq + n * K, K);
++        }
++        for (int s = 0; s < ks; s++) {
++            uint32_t * t = (uint32_t *) (Wp + ((size_t) g * ks + s) * 1024);
++            for (int p = 0; p < 16; p++)
++                for (int n = 0; n < 16; n++) {
++                    uint32_t v;
++                    memcpy(&v, wq + n * K + s * 64 + 4 * p, 4);
++                    t[p * 16 + n] = v;
++                }
++        }
++    }
++    barrier();
++
++    // phase 2
++    load_config();
++    const int64_t nmb = (M + MB - 1) / MB, nnb = (N + NB - 1) / NB;
++    for (int64_t u = ith; u < nmb * nnb; u += nth) {
++        const int64_t m0 = (u / nnb) * MB, n0 = (u % nnb) * NB;
++        const int64_t m1 = std::min(m0 + MB, M), n1 = std::min(n0 + NB, N);
++        for (int64_t n = n0; n < n1; n += 32) {
++            const uint8_t * B0 = Wp + (size_t) (n / 16) * ks * 1024;
++            const uint8_t * B1 = B0 + (size_t) ks * 1024;
++            const __m512 w0 = _mm512_loadu_ps(sw + n), w1 = _mm512_loadu_ps(sw + n + 16);
++            for (int64_t m = m0; m < m1; m += 32) {
++                mk32((const uint8_t *) (Xq + m * K), K, B0, B1, ks, cbuf, 32);
++                const int64_t mr = std::min<int64_t>(32, M - m);
++                for (int64_t r = 0; r < mr; r++) {
++                    const __m512 s = _mm512_set1_ps(sx[m + r]);
++                    float * out = (float *) yrow(a, m + r) + n;
++                    _mm512_storeu_ps(out,      _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_loadu_si512(cbuf + r * 32)),      _mm512_mul_ps(s, w0)));
++                    _mm512_storeu_ps(out + 16, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_loadu_si512(cbuf + r * 32 + 16)), _mm512_mul_ps(s, w1)));
++                }
++            }
++        }
++    }
++    _tile_release();
++}
++
++}  // namespace amxmm8
++
++#endif
+diff --git a/ggml/src/ggml-cpu/amx/amx-ptq1.h b/ggml/src/ggml-cpu/amx/amx-ptq1.h
+new file mode 100644
+index 0000000..71bb6eb
+--- /dev/null
++++ b/ggml/src/ggml-cpu/amx/amx-ptq1.h
+@@ -0,0 +1,111 @@
++// AVX-512 decode of ggml block_ptq1_0 rows (128 ternary weights in 28 bytes: qs[24] at 5 trits a byte, qh[2] at 4,
++// fp16 d) straight to bf16, and a 16x16 dword transpose for packing bf16 rows into AMX VNNI tiles.
++#pragma once
++#include <immintrin.h>
++#include <stdint.h>
++#include <string.h>
++
++namespace amxptq {
++
++static inline float fp16_to_f32(uint16_t h) { return _mm512_cvtss_f32(_mm512_cvtph_ps(_mm256_set1_epi16((short) h))); }
++
++// bf16 bits of a float, rounded as _mm512_cvtne2ps_pbh rounds it
++static inline uint16_t bf16_bits(float f) {
++    return (uint16_t) _mm_extract_epi16((__m128i) _mm256_castsi256_si128((__m256i) _mm512_cvtneps_pbh(_mm512_set1_ps(f))), 0);
++}
++
++// one row of K weights (K % 128 == 0) to bf16 (row_bf16), or 16 rows straight to VNNI tiles (pack16_rows); the values are those of ggml's dequantize_row_ptq1_0 rounded to bf16:
++// (t - 1) * d, with a zero weight carrying the sign of d, as 0.0f * d does
++static inline void row_bf16(const uint8_t * src, uint16_t * dst, int64_t K) {
++    // trit n of a byte b: q = (uint8)(b * 3^n), t = (q * 3) >> 8. Lanes of the four 32-weight vectors:
++    // a: qs[0..15] x 1 | x 3 (weights 0..31); b: qs[0..15] x 9 | x 27 (32..63)
++    // c: qs[0..15] x 81 | qs[16..23] x 1 | x 3 (64..95); d: qs[16..23] x 9 | x 27 | x 81 | qh[0..1] x 1, 3, 9, 27 (96..127)
++    const __m512i ma = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi16(1)), _mm256_set1_epi16(3), 1);
++    const __m512i mb = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi16(9)), _mm256_set1_epi16(27), 1);
++    const __m512i mc = _mm512_set_epi16(3, 3, 3, 3, 3, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1,
++                                        81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81, 81);
++    const __m512i md = _mm512_set_epi16(27, 27, 9, 9, 3, 3, 1, 1, 81, 81, 81, 81, 81, 81, 81, 81,
++                                        27, 27, 27, 27, 27, 27, 27, 27, 9, 9, 9, 9, 9, 9, 9, 9);
++    // z = [qs0..15 | bytes 16..31 of the block] as 16-bit lanes; ic/id pick the lanes of c and d from it
++    const __m512i ic = _mm512_set_epi16(23, 22, 21, 20, 19, 18, 17, 16, 23, 22, 21, 20, 19, 18, 17, 16,
++                                        15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
++    const __m512i id = _mm512_set_epi16(25, 24, 25, 24, 25, 24, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16,
++                                        23, 22, 21, 20, 19, 18, 17, 16, 23, 22, 21, 20, 19, 18, 17, 16);
++    const __m512i lo8 = _mm512_set1_epi16(0xFF), three = _mm512_set1_epi16(3), two = _mm512_set1_epi16(2);
++    const int64_t nb = K / 128;
++    for (int64_t i = 0; i < nb; i++) {
++        const uint8_t * b = src + i * 28;
++        uint16_t h;
++        memcpy(&h, b + 26, 2);
++        const float    d   = fp16_to_f32(h);
++        const uint16_t pos = bf16_bits(d), neg = (uint16_t) (pos ^ 0x8000), zero = (uint16_t) (pos & 0x8000);
++        const __m256i  x16 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *) b));
++        const __m256i  y16 = _mm256_cvtepu8_epi16(_mm_maskz_loadu_epi8(0x03FF, b + 16));  // qs[16..23], qh[0..1]
++        const __m512i  xx  = _mm512_inserti64x4(_mm512_castsi256_si512(x16), x16, 1);
++        const __m512i  z   = _mm512_inserti64x4(_mm512_castsi256_si512(x16), y16, 1);
++        const __m512i  src4[4] = {xx, xx, _mm512_permutexvar_epi16(ic, z), _mm512_permutexvar_epi16(id, z)};
++        const __m512i  mul4[4] = {ma, mb, mc, md};
++        const __m512i  vpos = _mm512_set1_epi16((short) pos), vneg = _mm512_set1_epi16((short) neg);
++        for (int j = 0; j < 4; j++) {
++            const __m512i q = _mm512_and_si512(_mm512_mullo_epi16(src4[j], mul4[j]), lo8);
++            const __m512i t = _mm512_srli_epi16(_mm512_mullo_epi16(q, three), 8);
++            __m512i r = _mm512_set1_epi16((short) zero);
++            r = _mm512_mask_mov_epi16(r, _mm512_cmpeq_epi16_mask(t, two), vpos);
++            r = _mm512_mask_mov_epi16(r, _mm512_cmpeq_epi16_mask(t, _mm512_setzero_si512()), vneg);
++            _mm512_storeu_si512((void *) (dst + i * 128 + j * 32), r);
++        }
++    }
++}
++
++// rows r[0..15] of 16 dwords -> out[p] = (r[0][p], ..., r[15][p])
++static inline void transpose16(__m512i r[16]) {
++    __m512i t[16], u[16];
++    for (int i = 0; i < 16; i += 2) {
++        t[i]     = _mm512_unpacklo_epi32(r[i], r[i + 1]);
++        t[i + 1] = _mm512_unpackhi_epi32(r[i], r[i + 1]);
++    }
++    for (int i = 0; i < 16; i += 4) {
++        u[i]     = _mm512_unpacklo_epi64(t[i], t[i + 2]);
++        u[i + 1] = _mm512_unpackhi_epi64(t[i], t[i + 2]);
++        u[i + 2] = _mm512_unpacklo_epi64(t[i + 1], t[i + 3]);
++        u[i + 3] = _mm512_unpackhi_epi64(t[i + 1], t[i + 3]);
++    }
++    for (int k = 0; k < 2; k++) {        // u[8k..8k+7] -> t[8k..8k+7]
++        for (int j = 0; j < 4; j++) {
++            t[8 * k + j]     = _mm512_shuffle_i32x4(u[8 * k + j], u[8 * k + 4 + j], 0x88);
++            t[8 * k + 4 + j] = _mm512_shuffle_i32x4(u[8 * k + j], u[8 * k + 4 + j], 0xdd);
++        }
++    }
++    for (int j = 0; j < 8; j++) {
++        r[j]     = _mm512_shuffle_i32x4(t[j], t[8 + j], 0x88);
++        r[8 + j] = _mm512_shuffle_i32x4(t[j], t[8 + j], 0xdd);
++    }
++}
++
++// 16 bf16 rows (row n at wb + n * K) -> ks VNNI tiles of 1024 bytes: tile s row p = k pair s*16+p, col n
++static inline void pack16(const uint16_t * wb, int64_t K, uint8_t * tiles) {
++    const int64_t ks = K / 32;
++    __m512i r[16];
++    for (int64_t s = 0; s < ks; s++) {
++        for (int n = 0; n < 16; n++) r[n] = _mm512_loadu_si512((const void *) (wb + n * K + s * 32));
++        transpose16(r);
++        for (int p = 0; p < 16; p++) _mm512_storeu_si512((void *) (tiles + s * 1024 + p * 64), r[p]);
++    }
++}
++
++// 16 ptq1_0 rows (row n at w + n * nbw1, K % 128 == 0) -> K/32 VNNI tiles, one 128-weight block at a time so the
++// bf16 rows stay in L1 (buf: 16 x 128 bf16)
++static inline void pack16_rows(const char * w, size_t nbw1, int64_t K, uint8_t * tiles, uint16_t * buf) {
++    __m512i r[16];
++    for (int64_t i = 0; i < K / 128; i++) {
++        for (int n = 0; n < 16; n++) row_bf16((const uint8_t *) (w + n * nbw1) + i * 28, buf + n * 128, 128);
++        for (int s = 0; s < 4; s++) {
++            for (int n = 0; n < 16; n++) r[n] = _mm512_loadu_si512((const void *) (buf + n * 128 + s * 32));
++            transpose16(r);
++            uint8_t * t = tiles + (i * 4 + s) * 1024;
++            for (int p = 0; p < 16; p++) _mm512_storeu_si512((void *) (t + p * 64), r[p]);
++        }
++    }
++}
++
++}  // namespace amxptq
+diff --git a/ggml/src/ggml-cpu/amx/mmq.cpp b/ggml/src/ggml-cpu/amx/mmq.cpp
+index 9f3a744..3f12951 100644
+--- a/ggml/src/ggml-cpu/amx/mmq.cpp
++++ b/ggml/src/ggml-cpu/amx/mmq.cpp
+@@ -202,11 +202,10 @@ struct tile_config_t{
+ //
+ 
+ inline void ggml_tile_config_init(void) {
+-    static thread_local bool done = false;
+-
+-    if (done) {
+-        return;
+-    }
++    // Always reload: the amx-ext kernels load their own tile shapes and
++    // release the tiles when done, so a cached "already configured" flag
++    // would run these kernels on released or reshaped tiles (#UD or wrong
++    // results). One ldtilecfg per thread per call is negligible.
+ 
+     alignas(64) tile_config_t tc = {};
+     tc.palette_id = 1;
+@@ -221,7 +220,6 @@ inline void ggml_tile_config_init(void) {
+     tc.rows[7] = 16;  tc.colsb[7] = 64;
+ 
+     _tile_loadconfig(&tc);
+-    done = true;
+ }
+ 
+ // we need an extra 16 * 4B (TILE_N * int32_t) for each NB/KB block for compensation.
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 10871fe..756bacb 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -16,6 +16,7 @@
+ #include "ggml.h"
+ #include "common.h"
+ #include "tiled/tiled.h"
++#include "amx/amx-ext.h"
+ 
+ #if defined(_MSC_VER) || defined(__MINGW32__)
+ #include <malloc.h> // using malloc.h with MSC/MINGW
+@@ -1324,6 +1325,9 @@ void ggml_compute_forward_mul_mat(
+     }
+ 
+     // If tiled is supported, it will execute the full op here and we return
++    if (ggml_amx_ext_mul_mat(params, dst)) {
++        return;
++    }
+     if (ggml_compute_forward_mul_mat_tiled(params, dst)) {
+         return;
+     }
+@@ -2961,6 +2965,7 @@ struct ggml_cplan ggml_graph_plan(
+                         // Workspace for tiled (see tiled.h)
+                         cur = GGML_PAD(cur, 64);
+                         cur += ggml_tiled_wdata_size(n_tasks, node);
++                        cur = MAX(cur, ggml_amx_ext_mul_mat_wsize(node, n_tasks));
+                     } break;
+                 case GGML_OP_MUL_MAT_ID:
+                     {
+@@ -3072,6 +3077,7 @@ struct ggml_cplan ggml_graph_plan(
+                         size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
+ 
+                         cur += MAX(prefill, decode);
++                        cur = MAX(cur, ggml_amx_ext_flash_attn_wsize(node, n_tasks));
+                     } break;
+                 case GGML_OP_FLASH_ATTN_BACK:
+                     {
+@@ -3176,6 +3182,72 @@ static int ggml_cpu_try_fuse_ops(
+     return 0;
+ }
+ 
++// GGML_OP_PROF=1: wall time per op kind, measured by thread 0 over the node and its barrier; table printed at exit.
++// Matrix products are keyed by weight type and weight name with digits folded (blocks.#.attn.qkv), so one line per
++// layer kind; effective TOPS = 2*K*N*M / time.
++#define GGML_OPPROF_N 512
++static struct { char key[96]; double us; long n; double ops; } ggml_opprof_tab[GGML_OPPROF_N];
++static int ggml_opprof_cnt = 0;
++
++static int ggml_opprof_on(void) {
++    static int v = -1;
++    if (v < 0) { const char * e = getenv("GGML_OP_PROF"); v = e && atoi(e) != 0; }
++    return v;
++}
++
++static void ggml_opprof_dump(void) {
++    double tot = 0;
++    for (int i = 0; i < ggml_opprof_cnt; i++) tot += ggml_opprof_tab[i].us;
++    int idx[GGML_OPPROF_N];
++    for (int i = 0; i < ggml_opprof_cnt; i++) idx[i] = i;
++    for (int i = 0; i < ggml_opprof_cnt; i++)
++        for (int j = i + 1; j < ggml_opprof_cnt; j++)
++            if (ggml_opprof_tab[idx[j]].us > ggml_opprof_tab[idx[i]].us) { int t = idx[i]; idx[i] = idx[j]; idx[j] = t; }
++    fprintf(stderr, "op profile: %.1f ms in graph nodes (thread 0, node + barrier)\n", tot / 1000.0);
++    for (int i = 0; i < ggml_opprof_cnt && i < 60; i++) {
++        const int k = idx[i];
++        fprintf(stderr, "  %-72s %10.1f ms %5.1f%% n=%-6ld", ggml_opprof_tab[k].key, ggml_opprof_tab[k].us / 1000.0,
++                tot > 0 ? 100.0 * ggml_opprof_tab[k].us / tot : 0.0, ggml_opprof_tab[k].n);
++        if (ggml_opprof_tab[k].ops > 0) fprintf(stderr, " %6.2f TOPS", ggml_opprof_tab[k].ops / ggml_opprof_tab[k].us / 1e6);
++        fprintf(stderr, "\n");
++    }
++}
++
++static void ggml_opprof_add(const struct ggml_tensor * node, int fused, double us) {
++    char key[96];
++    double ops = 0;
++    if (node->op == GGML_OP_MUL_MAT) {
++        const struct ggml_tensor * w = node->src[0];
++        const struct ggml_tensor * x = node->src[1];
++        char nm[64];
++        int j = 0;
++        for (const char * c = w->name; *c && j < 60; c++) {
++            if (*c >= '0' && *c <= '9') { if (j == 0 || nm[j - 1] != '#') nm[j++] = '#'; }
++            else nm[j++] = *c;
++        }
++        nm[j] = 0;
++        const char * shortnm = strlen(nm) > 44 ? nm + strlen(nm) - 44 : nm;
++        snprintf(key, sizeof key, "MUL_MAT %s %s M%s", ggml_type_name(w->type), shortnm,
++                 x->ne[1] * x->ne[2] * x->ne[3] >= 256 ? ">=256" : "<256");
++        ops = 2.0 * (double) w->ne[0] * (double) w->ne[1] * (double) (x->ne[1] * x->ne[2] * x->ne[3]);
++    } else if (node->op == GGML_OP_UNARY) {
++        snprintf(key, sizeof key, "%sUNARY %s", fused ? "FUSED " : "", ggml_unary_op_name(ggml_get_unary_op(node)));
++    } else {
++        snprintf(key, sizeof key, "%s%s", fused ? "FUSED " : "", ggml_op_name(node->op));
++    }
++    int i = 0;
++    while (i < ggml_opprof_cnt && strcmp(ggml_opprof_tab[i].key, key) != 0) i++;
++    if (i == ggml_opprof_cnt) {
++        if (ggml_opprof_cnt == GGML_OPPROF_N) return;
++        if (ggml_opprof_cnt == 0) atexit(ggml_opprof_dump);
++        snprintf(ggml_opprof_tab[i].key, sizeof ggml_opprof_tab[i].key, "%s", key);
++        ggml_opprof_cnt++;
++    }
++    ggml_opprof_tab[i].us += us;
++    ggml_opprof_tab[i].n++;
++    ggml_opprof_tab[i].ops += ops;
++}
++
+ static thread_ret_t ggml_graph_compute_thread(void * data) {
+     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
+     struct ggml_threadpool    * tp    = state->threadpool;
+@@ -3216,6 +3288,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+             continue;
+         }
+ 
++        const int64_t prof_t0 = state->ith == 0 && ggml_opprof_on() ? ggml_time_us() : 0;
++
+         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
+         // Try fused ops, fall back to normal compute
+         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
+@@ -3234,6 +3308,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+         if (node_n + 1 < cgraph->n_nodes) {
+             ggml_barrier(state->threadpool);
+         }
++        if (prof_t0) ggml_opprof_add(node, n_fused > 0, (double) (ggml_time_us() - prof_t0));
+     }
+ 
+ #ifdef GGML_USE_OPENMP
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 4300060..bb80f1c 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -1,3 +1,4 @@
++#include "amx/amx-ext.h"
+ #include "ops.h"
+ 
+ #include "ggml-cpu.h"
+@@ -9780,6 +9781,11 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+     GGML_ASSERT(nb1 <= nb2);
+     GGML_ASSERT(nb2 <= nb3);
+ 
++    // AMX bf16 kernel (amx/amx-ext.cpp) when eligible
++    if (ggml_amx_ext_flash_attn(params, dst)) {
++        return;
++    }
++
+     const int ith = params->ith;
+     const int nth = params->nth;
+ 

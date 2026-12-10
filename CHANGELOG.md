@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- CPU kernels for Intel AMX (`cpp/patches/0007-cpu-amx-kernels.patch`): int8 and bf16 tile matrix products, flash
+  attention and direct convolutions, used when the CPU backend is built with AMX (`GGML_NATIVE` on a Sapphire Rapids or
+  newer Xeon) and skipped otherwise. One 512 px picture on 4 threads: 14.2 s on the stock paths, 4.2 s with the
+  kernels (backbone 9.1 -> 3.0 s, decoder 4.7 -> 1.0 s). The runtime turns them on from 32 rows
+  (`GGML_AMX_EXT_MM_MIN`, set it to override); `GGML_AMX_EXT=0` turns them off. Each path repeats bit for bit, but the
+  int8 products round differently from the stock ones, so the same seed draws a different picture.
 - Decoder self-attention runs as one fused flash-attention node instead of matrix product, softmax and matrix product
   (bf16 tiles on CPUs with AMX). Pictures stay within 56.9 dB PSNR of the exact path (mean absolute difference 0.08
   grey levels). The image head keeps the exact path: it samples the decision codes, and a rounding difference there
