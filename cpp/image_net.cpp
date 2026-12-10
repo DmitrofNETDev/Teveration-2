@@ -248,7 +248,9 @@ static ggml_tensor * layer_norm(ggml_context * c, ggml_tensor * x, ggml_tensor *
 }
 
 // self-attention from a packed projection qkv [3 d, n] (q, k, v stacked along the features, heads major inside each)
-static ggml_tensor * attention(ggml_context * c, ggml_tensor * qkv, int d, int heads, ggml_tensor * mask) {
+// fused: one flash attention node (unmasked only; bf16 on the CPU AMX kernel), for the decoder, whose output is pixels.
+// The head keeps the exact path: it picks the decision codes by sampling, and a rounding difference changes the draws.
+static ggml_tensor * attention(ggml_context * c, ggml_tensor * qkv, int d, int heads, ggml_tensor * mask, bool fused = false) {
     const int64_t n = qkv->ne[1];
     const int hd = d / heads;
     auto part = [&](int k) {
@@ -257,6 +259,11 @@ static ggml_tensor * attention(ggml_context * c, ggml_tensor * qkv, int d, int h
     };
     ggml_tensor * q = ggml_permute(c, part(0), 0, 2, 1, 3);                      // [hd, n, heads]
     ggml_tensor * k = ggml_permute(c, part(1), 0, 2, 1, 3);
+    if (fused && !mask) {
+        // [hd, heads, n] out
+        ggml_tensor * o = ggml_flash_attn_ext(c, q, k, ggml_permute(c, part(2), 0, 2, 1, 3), nullptr, 1.0f / std::sqrt((float) hd), 0.0f, 0.0f);
+        return ggml_reshape_2d(c, o, d, n);
+    }
     ggml_tensor * v = ggml_cont(c, ggml_permute(c, part(2), 1, 2, 0, 3));        // [n, hd, heads]
     ggml_tensor * kq = ggml_mul_mat(c, k, q);                                    // [n_k, n_q, heads]
     kq = ggml_soft_max_ext(c, kq, mask, 1.0f / std::sqrt((float) hd), 0.0f);
@@ -433,7 +440,7 @@ std::vector<float> ImageNet::decode(const std::vector<int32_t> & codes, const st
             const std::string p = "transformer." + std::to_string(l) + ".";
             ggml_tensor * x_in = x;
             ggml_tensor * y = layer_norm(c, x, D(p + "ln_1.weight"), D(p + "ln_1.bias"), 1e-5f);
-            y = attention(c, lin(c, y, D(p + "attn.in_proj_weight"), D(p + "attn.in_proj_bias")), W, dec_heads, nullptr);
+            y = attention(c, lin(c, y, D(p + "attn.in_proj_weight"), D(p + "attn.in_proj_bias")), W, dec_heads, nullptr, true);
             x = ggml_add(c, x, lin(c, y, D(p + "attn.out_proj.weight"), D(p + "attn.out_proj.bias")));
             y = layer_norm(c, x, D(p + "ln_2.weight"), D(p + "ln_2.bias"), 1e-5f);
             y = lin(c, y, D(p + "mlp.c_fc.weight"), D(p + "mlp.c_fc.bias"));

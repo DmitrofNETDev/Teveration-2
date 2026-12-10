@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Decoder self-attention runs as one fused flash-attention node instead of matrix product, softmax and matrix product
+  (bf16 tiles on CPUs with AMX). Pictures stay within 56.9 dB PSNR of the exact path (mean absolute difference 0.08
+  grey levels). The image head keeps the exact path: it samples the decision codes, and a rounding difference there
+  changes the draws.
+
 ## 2.0.0 (2026-12-06)
 
 Teveration 2, the successor of Teveration 1. Same Jeveration model, same features, same interfaces.
