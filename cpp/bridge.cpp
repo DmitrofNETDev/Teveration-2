@@ -14,7 +14,7 @@ namespace tev {
 namespace {
 
 enum { K_PREFIX = 0, K_PROMPT = 1, K_SUFFIX = 2, K_TAIL = 3, K_PAD = 4 };
-struct Row { int kind, idx; std::vector<int> cover; int token; };
+struct Row { int kind, idx; std::vector<int> cover; int token; int a = -1, b = -1; };   // a, b: bytes of the flow prompt
 
 // a . b with eight independent sums, so the compiler can vectorize it without reassociating one sum
 inline float dot(const float * a, const float * b, int n) {
@@ -79,8 +79,8 @@ std::vector<Row> layout(const llama_vocab * q3, const llama_vocab * t2, const st
         if (a < raw)
             for (size_t i = 0; i < spans.size(); i++)
                 if (spans[i].first < std::min(b, raw) && spans[i].second > a) cover.push_back((int) i);
-        if (!cover.empty()) out.push_back({K_PROMPT, (int) j, cover, 0});
-        else out.push_back({K_SUFFIX, suffix++, {}, 0});
+        if (!cover.empty()) out.push_back({K_PROMPT, (int) j, cover, 0, a, b});
+        else out.push_back({K_SUFFIX, suffix++, {}, 0, a, b});
     }
     for (size_t j = 0; j < tail.size(); j++) out.push_back({K_TAIL, (int) j, {}, 0});
     for (int j = 0, n0 = (int) out.size(); n0 + j < rows; j++) out.push_back({K_PAD, n0 + j, {}, 0});
@@ -110,6 +110,14 @@ void Bridge::load(const std::string & path, int n_threads) {
     {
         const int64_t id = gguf_find_key(g, "bridge.tok_k");
         tok_k = id < 0 ? 0 : (int) gguf_get_val_u32(g, id);
+    }
+    {
+        const int64_t id = gguf_find_key(g, "quote.d");
+        q_d = 0;
+        if (id >= 0) {
+            q_d = u32("quote.d"); q_layers = u32("quote.layers"); q_heads = u32("quote.heads"); q_tok_k = u32("quote.tok_k");
+            q_db = u32("quote.db"); q_maxb = u32("quote.maxb"); q_maxt = u32("quote.maxt");
+        }
     }
     d = u32("bridge.d"); layers = u32("bridge.layers"); heads = u32("bridge.heads"); n_in = u32("bridge.n_in");
     width = u32("bridge.width"); out = u32("bridge.out"); rows = u32("bridge.rows"); t2_head = u32("bridge.t2_head");
@@ -270,7 +278,116 @@ std::vector<float> Bridge::condition(const std::vector<std::vector<float>> & sta
             float & v = y[(size_t) r * out + k];
             v = r < 3 ? prefix.w[(size_t) r * out + k] : v * sd.w[k] + mean.w[k];
         }
+    if (q_d > 0) {
+        // quoted spans of the prompt ("..." first, then curly quotes), quotes included; each prompt row whose bytes
+        // overlap one belongs to it
+        std::vector<std::pair<int, int>> spans;
+        const std::pair<const char *, const char *> marks[2] = {{"\"", "\""}, {"\xe2\x80\x9c", "\xe2\x80\x9d"}};
+        for (const auto & mk : marks) {
+            size_t at = 0;
+            while (true) {
+                const size_t o = prompt.find(mk.first, at);
+                if (o == std::string::npos) break;
+                const size_t c = prompt.find(mk.second, o + std::strlen(mk.first));
+                if (c == std::string::npos) break;
+                spans.push_back({(int) o, (int) (c + std::strlen(mk.second))});
+                at = c + std::strlen(mk.second);
+            }
+        }
+        for (const auto & sp : spans) {
+            std::vector<int> rr, ids;
+            std::vector<std::string> pieces;
+            for (int r = 0; r < (int) rws.size(); r++) {
+                const Row & row = rws[r];
+                if ((row.kind == K_PROMPT || row.kind == K_SUFFIX) && row.a < sp.second && row.b > sp.first) {
+                    rr.push_back(r); ids.push_back(row.token); pieces.push_back(flow.substr((size_t) row.a, (size_t) (row.b - row.a)));
+                }
+            }
+            if (rr.empty() || (int) rr.size() > q_maxt) continue;
+            const std::vector<float> q = quote_rows(ids, pieces);
+            for (size_t i = 0; i < rr.size(); i++)
+                memcpy(y.data() + (size_t) rr[i] * out, q.data() + i * (size_t) out, (size_t) out * sizeof(float));
+        }
+    }
     return y;
+}
+
+// The quote encoder (Teveration-4K distill/bridge/train_quote.py): each token is its bytes (embedded per position,
+// zero past its end) and its token code, a pre-norm causal transformer (PyTorch TransformerEncoderLayer, GELU) runs
+// over the span, and the head writes klein's raw rows (trained in txt_in's space, exported through its pseudo-inverse).
+std::vector<float> Bridge::quote_rows(const std::vector<int> & ids, const std::vector<std::string> & pieces) const {
+    const int T = (int) ids.size(), D = q_d, H = q_heads, dh = D / H;
+    auto W = [&](const std::string & n) -> const Mat & { return get("quote." + n); };
+    auto lin = [&](const std::vector<float> & x, int n, const Mat & w, const Mat & b) {
+        std::vector<float> y2((size_t) n * w.rows);
+        parallel_for(w.rows, threads, [&](int o) {
+            const float * wr = w.w.data() + (size_t) o * w.cols;
+            for (int i = 0; i < n; i++) y2[(size_t) i * w.rows + o] = dot(x.data() + (size_t) i * w.cols, wr, w.cols) + b.w[o];
+        });
+        return y2;
+    };
+    auto lnorm = [&](const std::vector<float> & x, int n, const std::string & name) {
+        const Mat & g = W(name + ".weight"), & b = W(name + ".bias");
+        std::vector<float> y2((size_t) n * D);
+        for (int i = 0; i < n; i++) {
+            const float * a = x.data() + (size_t) i * D;
+            double mu = 0, var = 0;
+            for (int k = 0; k < D; k++) mu += a[k];
+            mu /= D;
+            for (int k = 0; k < D; k++) var += (a[k] - mu) * (a[k] - mu);
+            const float r = (float) (1.0 / std::sqrt(var / D + 1e-5));
+            for (int k = 0; k < D; k++) y2[(size_t) i * D + k] = (float) (a[k] - mu) * r * g.w[k] + b.w[k];
+        }
+        return y2;
+    };
+    // input: bytes and token codes
+    const Mat & be = W("byte.weight"), & bp = W("bpos"), & tf = get("tok_feats");
+    const int nin = q_maxb * q_db + q_tok_k;
+    std::vector<float> e((size_t) T * nin, 0.f);
+    for (int t = 0; t < T; t++) {
+        float * et = e.data() + (size_t) t * nin;
+        const std::string & pc = pieces[t];
+        for (int j = 0; j < q_maxb && j < (int) pc.size(); j++) {
+            const int b = (unsigned char) pc[j] + 1;
+            for (int k = 0; k < q_db; k++) et[j * q_db + k] = be.w[(size_t) b * q_db + k] + bp.w[(size_t) j * q_db + k];
+        }
+        if (ids[t] >= 0 && ids[t] < tf.rows)
+            for (int k = 0; k < q_tok_k; k++) et[q_maxb * q_db + k] = tf.w[(size_t) ids[t] * tf.cols + k];
+    }
+    std::vector<float> x = lin(e, T, W("inp.weight"), W("inp.bias"));
+    const Mat & pos = W("pos");
+    for (int t = 0; t < T; t++)
+        for (int k = 0; k < D; k++) x[(size_t) t * D + k] += pos.w[(size_t) t * D + k];
+    const float scale = 1.0f / std::sqrt((float) dh);
+    for (int l = 0; l < q_layers; l++) {
+        const std::string p = "blocks." + std::to_string(l) + ".";
+        const std::vector<float> qkv = lin(lnorm(x, T, p + "norm1"), T, W(p + "self_attn.in_proj_weight"), W(p + "self_attn.in_proj_bias"));
+        std::vector<float> o((size_t) T * D, 0.f);
+        for (int h = 0; h < H; h++)
+            for (int i = 0; i < T; i++) {               // causal: token i sees tokens 0..i
+                std::vector<float> s((size_t) i + 1);
+                float mx = -1e30f;
+                for (int j = 0; j <= i; j++) {
+                    float a = 0.f;
+                    for (int k = 0; k < dh; k++) a += qkv[(size_t) i * 3 * D + h * dh + k] * qkv[(size_t) j * 3 * D + D + h * dh + k];
+                    s[j] = a * scale; mx = std::max(mx, s[j]);
+                }
+                float sum = 0.f;
+                for (int j = 0; j <= i; j++) { s[j] = std::exp(s[j] - mx); sum += s[j]; }
+                for (int k = 0; k < dh; k++) {
+                    float a = 0.f;
+                    for (int j = 0; j <= i; j++) a += s[j] * qkv[(size_t) j * 3 * D + 2 * D + h * dh + k];
+                    o[(size_t) i * D + h * dh + k] = a / sum;
+                }
+            }
+        std::vector<float> t2 = lin(o, T, W(p + "self_attn.out_proj.weight"), W(p + "self_attn.out_proj.bias"));
+        for (size_t i = 0; i < x.size(); i++) x[i] += t2[i];
+        std::vector<float> f = lin(lnorm(x, T, p + "norm2"), T, W(p + "linear1.weight"), W(p + "linear1.bias"));
+        for (float & v : f) v = 0.5f * v * (1.0f + std::erf(v * 0.70710678f));
+        t2 = lin(f, T, W(p + "linear2.weight"), W(p + "linear2.bias"));
+        for (size_t i = 0; i < x.size(); i++) x[i] += t2[i];
+    }
+    return lin(lnorm(x, T, "norm"), T, W("head.weight"), W("head.bias"));
 }
 
 }  // namespace tev

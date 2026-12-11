@@ -21,6 +21,9 @@ struct Bridge {
     std::map<std::string, Mat> m;
     int d = 0, layers = 0, heads = 0, n_in = 0, width = 0, out = 0, rows = 0, t2_head = 8;
     int tok_k = 0;                   // > 0: rows also read their Qwen3 token's embedding features (tok_feats)
+    // quote encoder (quote.* in the bridge file; q_d 0: none): writes the rows of each quoted span from the span's own
+    // Qwen3 tokens (their bytes and token codes), in place of the bridge's rows, so the flow model can spell the quote
+    int q_d = 0, q_layers = 0, q_heads = 0, q_tok_k = 0, q_db = 0, q_maxb = 0, q_maxt = 0;
     std::vector<int> t2_layers;      // the decision model's layers the bridge reads
     llama_model * vocab_model = nullptr;
     int threads = 1;
@@ -33,6 +36,9 @@ struct Bridge {
     // t2: the decision model's vocabulary -> [rows * out] in klein's units
     std::vector<float> condition(const std::vector<std::vector<float>> & states, int n_tokens, const std::string & prompt,
                                  const std::string & flow, const llama_vocab * t2) const;
+
+    // the quote encoder's rows [ids.size() * out] for one quoted span: Qwen3 token ids and each token's bytes
+    std::vector<float> quote_rows(const std::vector<int> & ids, const std::vector<std::string> & pieces) const;
 
   private:
     const Mat & get(const std::string & name) const;
