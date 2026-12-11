@@ -11,7 +11,9 @@
   A bridge with `bridge.tok_k` also reads each row's Qwen3 token through its stored token features. A bridge with
   `quote.*` tensors also writes the rows of each quoted span (straight or curly quotes) from the span's own Qwen3 tokens,
   their bytes and token codes, with a small causal transformer, in place of the bridge's rows (matches PyTorch to 3e-4
-  relative error with 8-bit weights), so the flow model can spell the quote.
+  relative error with 8-bit weights), so the flow model can spell the quote. `TEV_BRIDGE_PADS=0` (research) leaves
+  out the pad rows; `tev_klein_condition` reports the rows it writes (a size query computes them and the next call on
+  the same prompt copies them).
 - CPU kernels for Intel AMX (`cpp/patches/0007-cpu-amx-kernels.patch`): int8 and bf16 tile matrix products, flash
   attention and direct convolutions, used when the CPU backend is built with AMX (`GGML_NATIVE` on a Sapphire Rapids or
   newer Xeon) and skipped otherwise. One 512 px picture on 4 threads: 14.2 s on the stock paths, 4.2 s with the

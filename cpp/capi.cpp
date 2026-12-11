@@ -13,6 +13,8 @@ using namespace tev;
 struct tev_model {
     Teveration m;
     std::string backend, classes;
+    std::string cond_prompt, cond_flow;   // the last klein conditioning, so the size query and the fill agree
+    std::vector<float> cond;
 };
 
 static thread_local std::string g_error;
@@ -175,18 +177,20 @@ int tev_decode_source(tev_model * m, const int32_t * codes, const uint8_t * sour
 }
 
 int tev_load_bridge(tev_model * m, const char * path) {
-    return guarded([&] { m->m.load_bridge(path ? path : ""); });
+    return guarded([&] { m->cond.clear(); m->m.load_bridge(path ? path : ""); });
 }
 
 int tev_klein_condition(tev_model * m, const char * prompt, const char * flow, float * out, int32_t * rows, int32_t * width) {
     return guarded([&] {
         if (!m->m.has_bridge) fail("no bridge is loaded (tev_load_bridge)");
-        if (rows) *rows = m->m.bridge.rows;
+        const std::string p = prompt ? prompt : "", f = flow ? flow : p;
+        if (m->cond.empty() || m->cond_prompt != p || m->cond_flow != f) {   // the row count can depend on the prompt
+            m->cond = m->m.klein_condition(p, f);
+            m->cond_prompt = p, m->cond_flow = f;
+        }
+        if (rows) *rows = (int32_t) (m->cond.size() / (size_t) m->m.bridge.out);
         if (width) *width = m->m.bridge.out;
-        if (!out) return;
-        const std::string p = prompt ? prompt : "";
-        const std::vector<float> c = m->m.klein_condition(p, flow ? flow : p);
-        memcpy(out, c.data(), c.size() * sizeof(float));
+        if (out) memcpy(out, m->cond.data(), m->cond.size() * sizeof(float));
     });
 }
 

@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "bridge.h"
 #include "util.h"
 
@@ -308,6 +309,13 @@ std::vector<float> Bridge::condition(const std::vector<std::vector<float>> & sta
             for (size_t i = 0; i < rr.size(); i++)
                 memcpy(y.data() + (size_t) rr[i] * out, q.data() + i * (size_t) out, (size_t) out * sizeof(float));
         }
+    }
+    // TEV_BRIDGE_PADS=0 (research): leave out the pad rows (they come last), so the flow model reads only the template,
+    // the prompt and the tail
+    if (const char * e = std::getenv("TEV_BRIDGE_PADS"); e && *e && std::atoi(e) == 0) {
+        size_t keep = 0;
+        for (const Row & row : rws) keep += row.kind != K_PAD;
+        y.resize(keep * (size_t) out);
     }
     return y;
 }
