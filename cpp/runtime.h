@@ -2,6 +2,7 @@
 #pragma once
 
 #include "backbone.h"
+#include "bridge.h"
 #include "clip_bpe.h"
 #include "image_net.h"
 
@@ -70,6 +71,14 @@ struct Teveration {
     Image decode_i2i(const std::vector<int32_t> & codes, const uint8_t * source_rgb, const std::string & task, const std::string & caption);
     // segmentation, depth and surface normals of a picture of any size
     DenseResult dense_predict(const Image & picture);
+
+    // klein's conditioning from the decision model (the bridge): load_bridge once, then klein_condition after (or
+    // instead of) text_to_image on the same prompt; flow: klein's prompt. -> [bridge.rows * bridge.out]
+    Bridge bridge;
+    bool has_bridge = false;
+    void load_bridge(const std::string & path);
+    std::vector<float> klein_condition(const std::string & prompt, const std::string & flow);
+    std::string kept_prompt;                           // the prompt whose states the backbone kept last
 
     // pieces, public for the tests
     std::vector<llama_token> t2i_tokens(const std::string & prompt) const;

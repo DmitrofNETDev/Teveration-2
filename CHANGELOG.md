@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- C interface: `tev_load_bridge` and `tev_klein_condition`. A bridge file (Teveration 4K) maps the backbone's prompt
+  states to FLUX.2 klein's conditioning, so a cascade on Teveration needs no text encoder of its own. With a bridge loaded
+  the backbone keeps its prompt's hidden states at the bridge's layers on every text-to-image call (an evaluation
+  callback on a context made again; the prompt tokens become outputs so the last layer keeps them), and the condition
+  is ready 0.46 s after the picture on two CPU threads; another prompt costs one prefix pass. Matches the PyTorch bridge
+  to 1.4e-4 relative per row.
 - CPU kernels for Intel AMX (`cpp/patches/0007-cpu-amx-kernels.patch`): int8 and bf16 tile matrix products, flash
   attention and direct convolutions, used when the CPU backend is built with AMX (`GGML_NATIVE` on a Sapphire Rapids or
   newer Xeon) and skipped otherwise. One 512 px picture on 4 threads: 14.2 s on the stock paths, 4.2 s with the

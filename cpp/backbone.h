@@ -36,6 +36,18 @@ struct Backbone {
 
     // text positions 0 .. n-1 as (t, h, w) triples starting at `first`
     static std::vector<int32_t> text_pos(int first, int n);
+
+    // Keep the hidden states of the prefix's text tokens at these layers on every forward() (for the klein bridge):
+    // the context is made again with an evaluation callback. kept[i]: [n_kept * n_embd] for keep_layers[i].
+    void keep_prefix(const std::vector<int> & layers);
+    std::vector<int> keep_layers;
+    std::vector<std::vector<float>> kept;
+    int n_kept = 0;
+    bool keeping = false;           // true while the prefix decodes
+
+  private:
+    int n_threads_ = 0;
+    void make_context(bool callback);
 };
 
 }  // namespace tev

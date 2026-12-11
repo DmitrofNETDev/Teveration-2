@@ -174,4 +174,20 @@ int tev_decode_source(tev_model * m, const int32_t * codes, const uint8_t * sour
     });
 }
 
+int tev_load_bridge(tev_model * m, const char * path) {
+    return guarded([&] { m->m.load_bridge(path ? path : ""); });
+}
+
+int tev_klein_condition(tev_model * m, const char * prompt, const char * flow, float * out, int32_t * rows, int32_t * width) {
+    return guarded([&] {
+        if (!m->m.has_bridge) fail("no bridge is loaded (tev_load_bridge)");
+        if (rows) *rows = m->m.bridge.rows;
+        if (width) *width = m->m.bridge.out;
+        if (!out) return;
+        const std::string p = prompt ? prompt : "";
+        const std::vector<float> c = m->m.klein_condition(p, flow ? flow : p);
+        memcpy(out, c.data(), c.size() * sizeof(float));
+    });
+}
+
 }  // extern "C"

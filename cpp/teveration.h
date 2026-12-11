@@ -65,6 +65,14 @@ TEV_API int tev_image_to_image_ex(tev_model * m, const uint8_t * source, int wid
 /* the source decoder on given codes: source 512 * 512 * 3 bytes, task as in tev_image_to_image */
 TEV_API int tev_decode_source(tev_model * m, const int32_t * codes, const uint8_t * source, const char * task, const char * caption, uint8_t * out_rgb);
 
+/* ---- the klein bridge (Teveration 4K) -----------------------------------------------------------------------------------
+ * A bridge file maps the backbone's prompt states to the conditioning of FLUX.2 klein (its text encoder's output), so a
+ * cascade needs no text encoder of its own. After tev_load_bridge every text-to-image call keeps its prompt's states, and
+ * tev_klein_condition on the same prompt reads them (another prompt costs one prefix pass). flow: klein's prompt (NULL: the
+ * prompt). out: rows * width floats, row-major (NULL: only rows and width are written). */
+TEV_API int tev_load_bridge(tev_model * m, const char * path);
+TEV_API int tev_klein_condition(tev_model * m, const char * prompt, const char * flow, float * out, int32_t * rows, int32_t * width);
+
 #ifdef __cplusplus
 }
 #endif

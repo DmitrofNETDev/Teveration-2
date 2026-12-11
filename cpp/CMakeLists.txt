@@ -63,7 +63,7 @@ set(LLAMA_CURL OFF CACHE BOOL "" FORCE)
 add_subdirectory(${LLAMA_DIR} llama.cpp EXCLUDE_FROM_ALL)
 add_subdirectory(${LLAMA_DIR}/tools/mtmd mtmd EXCLUDE_FROM_ALL)      # the vision tower (clip.cpp)
 
-add_library(teveration_core STATIC image_net.cpp backbone.cpp runtime.cpp clip_bpe.cpp)
+add_library(teveration_core STATIC image_net.cpp backbone.cpp runtime.cpp clip_bpe.cpp bridge.cpp)
 target_include_directories(teveration_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${LLAMA_DIR}/tools/mtmd ${LLAMA_DIR}/vendor)
 target_include_directories(teveration_core PRIVATE ${LLAMA_DIR}/src)
 target_link_libraries(teveration_core PUBLIC llama ggml mtmd)

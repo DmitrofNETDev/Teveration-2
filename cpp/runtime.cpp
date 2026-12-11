@@ -331,6 +331,7 @@ Image Teveration::text_to_image(const std::string & prompt, uint64_t seed, std::
     const std::vector<float> din = net.decision_inputs(state, k);
     const double t1 = tev_now();
     const std::vector<float> hq = bb.forward({seg}, din, Backbone::text_pos(n, net.n_codes));
+    kept_prompt = has_bridge ? prompt : std::string();
     const double t2 = tev_now();
     const std::vector<float> logits = net.code_logits(hq, state, k);
     const double t3 = tev_now();
@@ -412,6 +413,7 @@ Image Teveration::image_to_image(const Image & source_in, const std::string & ta
     std::vector<llama_token> instr = bb.tokenize(with_caption(net.i2i_instruction[ti], caption));
     if ((int) instr.size() > net.max_prompt_tokens) instr.resize(net.max_prompt_tokens);
     const std::vector<Segment> prefix = image_prefix(*this, vis, gh, gw, instr, last);
+    kept_prompt.clear();                               // the backbone keeps this call's prefix states
     const std::vector<float> hq = bb.forward(prefix, net.decision_inputs(state, k), Backbone::text_pos(last + 1, net.n_codes));
     const std::vector<float> logits = net.code_logits(hq, state, k);
     const std::vector<int32_t> codes = sample_codes(logits, rng, u_in);
@@ -452,6 +454,7 @@ DenseResult Teveration::dense_predict(const Image & picture) {
                 p[1] = s + r;
                 p[2] = s + c;
             }
+        kept_prompt.clear();                               // the backbone keeps this call's prefix states
         const std::vector<float> hq = bb.forward(prefix, queries, pos);
         const std::vector<float> raw = net.dense_readout(net.dense_tasks[t], hq, gh, gw, C);
         const std::vector<float> full = interp(raw, C, gh * net.dense_sub, gw * net.dense_sub, H, W);
@@ -479,6 +482,27 @@ DenseResult Teveration::dense_predict(const Image & picture) {
         }
     }
     return res;
+}
+
+void Teveration::load_bridge(const std::string & path) {
+    bridge.load(path, opt.threads);
+    if (bridge.width != bb.n_embd) fail("the bridge reads states " + std::to_string(bridge.width) + " wide, the backbone's are " + std::to_string(bb.n_embd));
+    bb.keep_prefix(bridge.t2_layers);
+    has_bridge = true;
+    kept_prompt.clear();
+}
+
+std::vector<float> Teveration::klein_condition(const std::string & prompt, const std::string & flow) {
+    if (!has_bridge) fail("no bridge is loaded");
+    if (kept_prompt != prompt) {                       // the states of another prompt: run the prefix on its own
+        Segment seg;
+        seg.tokens = t2i_tokens(prompt);
+        seg.pos = Backbone::text_pos(0, (int) seg.tokens.size());
+        std::vector<float> one((size_t) bb.n_embd, 0.0f);
+        bb.forward({seg}, one, Backbone::text_pos((int) seg.tokens.size(), 1));
+        kept_prompt = prompt;
+    }
+    return bridge.condition(bb.kept, bb.n_kept, prompt, flow, llama_model_get_vocab(bb.model));
 }
 
 }  // namespace tev
