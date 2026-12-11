@@ -20,6 +20,7 @@ struct Bridge {
 
     std::map<std::string, Mat> m;
     int d = 0, layers = 0, heads = 0, n_in = 0, width = 0, out = 0, rows = 0, t2_head = 8;
+    int tok_k = 0;                   // > 0: rows also read their Qwen3 token's embedding features (tok_feats)
     std::vector<int> t2_layers;      // the decision model's layers the bridge reads
     llama_model * vocab_model = nullptr;
     int threads = 1;

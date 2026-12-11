@@ -14,7 +14,7 @@ namespace tev {
 namespace {
 
 enum { K_PREFIX = 0, K_PROMPT = 1, K_SUFFIX = 2, K_TAIL = 3, K_PAD = 4 };
-struct Row { int kind, idx; std::vector<int> cover; };
+struct Row { int kind, idx; std::vector<int> cover; int token; };
 
 // a . b with eight independent sums, so the compiler can vectorize it without reassociating one sum
 inline float dot(const float * a, const float * b, int n) {
@@ -38,7 +38,7 @@ void parallel_for(int n, int threads, F && f) {
     for (auto & th : pool) th.join();
 }
 
-std::vector<int> token_lengths(const llama_vocab * v, const std::string & text, bool special) {
+std::vector<int> token_lengths(const llama_vocab * v, const std::string & text, bool special, std::vector<int> * id_out = nullptr) {
     std::vector<llama_token> ids(text.size() + 16);
     int n = llama_tokenize(v, text.c_str(), (int32_t) text.size(), ids.data(), (int32_t) ids.size(), false, special);
     if (n < 0) {
@@ -46,6 +46,7 @@ std::vector<int> token_lengths(const llama_vocab * v, const std::string & text, 
         n = llama_tokenize(v, text.c_str(), (int32_t) text.size(), ids.data(), (int32_t) ids.size(), false, special);
     }
     std::vector<int> len((size_t) std::max(n, 0));
+    if (id_out) id_out->insert(id_out->end(), ids.begin(), ids.begin() + std::max(n, 0));
     char piece[512];
     for (int i = 0; i < n; i++) {
         const int l = llama_token_to_piece(v, ids[i], piece, sizeof(piece), 0, true);
@@ -57,9 +58,10 @@ std::vector<int> token_lengths(const llama_vocab * v, const std::string & text, 
 // klein's rows: "<|im_start|>user\n", the flow prompt and the assistant tail, tokenized apart by Qwen3, then pads; a
 // row of the prompt covers the decision-model prompt tokens whose bytes overlap its own
 std::vector<Row> layout(const llama_vocab * q3, const llama_vocab * t2, const std::string & prompt, const std::string & flow, int rows, int & n_t2) {
-    const std::vector<int> pre = token_lengths(q3, "<|im_start|>user\n", true);
-    const std::vector<int> mid = token_lengths(q3, flow, false);
-    const std::vector<int> tail = token_lengths(q3, "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", true);
+    std::vector<int> ids;
+    const std::vector<int> pre = token_lengths(q3, "<|im_start|>user\n", true, &ids);
+    const std::vector<int> mid = token_lengths(q3, flow, false, &ids);
+    const std::vector<int> tail = token_lengths(q3, "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n", true, &ids);
     const std::vector<int> t2len = token_lengths(t2, prompt, false);
     n_t2 = (int) t2len.size();
     std::vector<std::pair<int, int>> spans;
@@ -67,7 +69,7 @@ std::vector<Row> layout(const llama_vocab * q3, const llama_vocab * t2, const st
     for (int l : t2len) { spans.push_back({at, at + l}); at += l; }
     const int raw = (int) prompt.size();
     std::vector<Row> out;
-    for (size_t j = 0; j < pre.size(); j++) out.push_back({K_PREFIX, (int) j, {}});
+    for (size_t j = 0; j < pre.size(); j++) out.push_back({K_PREFIX, (int) j, {}, 0});
     at = 0;
     int suffix = 0;
     for (size_t j = 0; j < mid.size(); j++) {
@@ -77,12 +79,13 @@ std::vector<Row> layout(const llama_vocab * q3, const llama_vocab * t2, const st
         if (a < raw)
             for (size_t i = 0; i < spans.size(); i++)
                 if (spans[i].first < std::min(b, raw) && spans[i].second > a) cover.push_back((int) i);
-        if (!cover.empty()) out.push_back({K_PROMPT, (int) j, cover});
-        else out.push_back({K_SUFFIX, suffix++, {}});
+        if (!cover.empty()) out.push_back({K_PROMPT, (int) j, cover, 0});
+        else out.push_back({K_SUFFIX, suffix++, {}, 0});
     }
-    for (size_t j = 0; j < tail.size(); j++) out.push_back({K_TAIL, (int) j, {}});
-    for (int j = 0, n0 = (int) out.size(); n0 + j < rows; j++) out.push_back({K_PAD, n0 + j, {}});
+    for (size_t j = 0; j < tail.size(); j++) out.push_back({K_TAIL, (int) j, {}, 0});
+    for (int j = 0, n0 = (int) out.size(); n0 + j < rows; j++) out.push_back({K_PAD, n0 + j, {}, 0});
     out.resize(std::min<size_t>(out.size(), (size_t) rows));
+    for (size_t r = 0; r < out.size(); r++) out[r].token = r < ids.size() ? ids[r] : 151643;     // pads: <|endoftext|>
     return out;
 }
 
@@ -104,6 +107,10 @@ void Bridge::load(const std::string & path, int n_threads) {
         if (id < 0) fail(std::string("the bridge file has no key ") + k);
         return (int) gguf_get_val_u32(g, id);
     };
+    {
+        const int64_t id = gguf_find_key(g, "bridge.tok_k");
+        tok_k = id < 0 ? 0 : (int) gguf_get_val_u32(g, id);
+    }
     d = u32("bridge.d"); layers = u32("bridge.layers"); heads = u32("bridge.heads"); n_in = u32("bridge.n_in");
     width = u32("bridge.width"); out = u32("bridge.out"); rows = u32("bridge.rows"); t2_head = u32("bridge.t2_head");
     const int64_t lid = gguf_find_key(g, "bridge.t2_layers");
@@ -230,6 +237,15 @@ std::vector<float> Bridge::condition(const std::vector<std::vector<float>> & sta
         }
         const std::vector<float> sp = lin(pooled, R, "span");
         for (size_t i = 0; i < x.size(); i++) x[i] += sp[i];
+        if (tok_k > 0) {                   // each row's own Qwen3 token, as fixed embedding features
+            const Mat & tf = get("tok_feats");
+            std::vector<float> f((size_t) R * tok_k, 0.f);
+            for (int r = 0; r < (int) rws.size(); r++)
+                if (rws[r].token >= 0 && rws[r].token < tf.rows)
+                    memcpy(f.data() + (size_t) r * tok_k, tf.w.data() + (size_t) rws[r].token * tf.cols, tok_k * sizeof(float));
+            const std::vector<float> tq = lin(f, R, "q_tok");
+            for (size_t i = 0; i < x.size(); i++) x[i] += tq[i];
+        }
     }
     for (int l = 0; l < layers; l++) {
         const std::string p = "blocks." + std::to_string(l) + ".";
