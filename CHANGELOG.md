@@ -20,6 +20,16 @@
   kernels (backbone 9.1 -> 3.0 s, decoder 4.7 -> 1.0 s). The runtime turns them on from 32 rows
   (`GGML_AMX_EXT_MM_MIN`, set it to override); `GGML_AMX_EXT=0` turns them off. Each path repeats bit for bit, but the
   int8 products round differently from the stock ones, so the same seed draws a different picture.
+- CPU kernels for AVX-512 CPUs without AMX (`cpp/patches/0008-cpu-avx512-vnni-bf16-kernels.patch`, on top of
+  0007): the backbone's ternary (`ptq1_0`) matrix products in int8 on AVX-512 VNNI (each thread decodes a 32-column
+  panel of weights to bytes and multiplies 8-bit activations, 0.9 TOPS on 4 threads against 0.14 on the stock path),
+  flash attention in bf16 on AVX-512 BF16 (the AMX kernel's packed tiles read with VDPBF16PS), and the exact-erf GELU
+  16 lanes at a time (8 on AVX2; it was a scalar `erff` loop, 0.38 s of the decoder). One 512 px picture on 4 threads
+  of a 2.1 GHz Xeon, with AMX left out of the build: 13.1-13.5 s on the stock paths, 6.0 s with the kernels; with AMX
+  6.4 -> 5.8 s (the GELU). `GGML_AMX_EXT_AVX_MM` picks the matrix path without AMX (1, the default: ternary weights in
+  int8; 3: ternary in bf16; 2: also every other type in bf16; 0: stock); `GGML_AMX_EXT_PTQ1=8` runs the ternary
+  products in int8 on AMX CPUs as well (4.9 s). The int8 products round like the stock path's 8-bit activations, so
+  a seed draws another picture of the same quality; the GELU moves the decoder's pixels by 0.12 grey levels on average.
 - Decoder self-attention runs as one fused flash-attention node instead of matrix product, softmax and matrix product
   (bf16 tiles on CPUs with AMX). Pictures stay within 56.9 dB PSNR of the exact path (mean absolute difference 0.08
   grey levels). The image head keeps the exact path: it samples the decision codes, and a rounding difference there
