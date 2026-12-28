@@ -2,14 +2,12 @@ name: release extras
 # Two things the tag build cannot be relied on for:
 #   notes  the text of each release, from docs/releases/<tag>.md
 #   macos  the macOS archive of the latest release. Apple-silicon runners are often not free when a tag is pushed and the
-#          job is dropped after 15 minutes, so this workflow tries again every hour until the archive is attached. It
-#          asks for several runner images at once; whichever gets a runner builds and tests it.
+#          job is dropped after 15 minutes; dispatch this workflow again if the archive needs rebuilding.
+#          It asks for several runner images at once; whichever gets a runner builds and tests it.
 on:
   push:
     branches: ["main"]
     paths: ["docs/releases/**", ".github/workflows/release-extras.yml"]
-  schedule:
-    - cron: "17 * * * *"
   workflow_dispatch:
 
 permissions:
