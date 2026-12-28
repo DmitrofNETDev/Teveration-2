@@ -165,6 +165,7 @@ jobs:
         with:
           name: ${{ matrix.name }}-${{ matrix.os }}
           path: "*.zip"
+          retention-days: 1
       - name: Attach to the release
         if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
